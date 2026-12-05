@@ -78,12 +78,16 @@ fun steps(): List<Step> = buildList {
             "Open",
             open = { ctx -> if (!openAutostart(ctx)) appInfo(ctx) },
         ))
-        add(Step(
-            "bgactivity", "Allow background activity",
+    }
+    // Shown on ColorOS always, and on any phone that has been caught pausing the app.
+    if (isColorOs || Repo.frozenRecently()) add(Step(
+        "bgactivity", "Allow background activity",
+        (if (Repo.frozenRecently()) "⚠ Your phone paused claude while you were using it, so your status was wrong. " else "") +
             "In App info → Battery usage, turn on \"Allow background activity\" (and \"Allow foreground activity\" if it's there).",
-            "Open App info",
-            open = ::appInfo,
-        ))
+        "Open App info",
+        open = ::appInfo,
+    ))
+    if (isColorOs) {
         add(Step(
             "lock", "Lock in recent apps",
             "Open recent apps, tap the icon or ⋮ above the claude card, and tap Lock. A padlock appears and Clear all won't close it.",

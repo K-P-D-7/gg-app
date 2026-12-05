@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 
@@ -27,7 +28,10 @@ class PresenceService : Service() {
     private val tick = object : Runnable {
         override fun run() {
             val inUse = (getSystemService(POWER_SERVICE) as PowerManager).isInteractive && !locked()
-            if (inUse != Repo.active) Repo.setActive(inUse) else Repo.beat()
+            val t = SystemClock.elapsedRealtime()
+            if (inUse && Repo.active && inUseSince > 0 && t - lastTick > 150_000) Repo.markFrozen()
+            if (inUse) lastTick = t
+            if (inUse != Repo.active) active(inUse) else Repo.beat()
             handler.postDelayed(this, 60_000)
         }
     }
@@ -35,11 +39,24 @@ class PresenceService : Service() {
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
             when (i.action) {
-                Intent.ACTION_USER_PRESENT -> Repo.setActive(true)
-                Intent.ACTION_SCREEN_ON -> if (!locked()) Repo.setActive(true)
-                Intent.ACTION_SCREEN_OFF -> Repo.setActive(false)
+                Intent.ACTION_USER_PRESENT -> active(true)
+                Intent.ACTION_SCREEN_ON -> if (!locked()) active(true)
+                Intent.ACTION_SCREEN_OFF -> active(false)
             }
         }
+    }
+
+    // Freeze detection: while the phone is in use the minute timer should fire every ~60 s.
+    // If it didn't fire for over 2.5 minutes of continuous use, the system paused (froze) this app.
+    private var inUseSince = 0L
+    private var lastTick = 0L
+
+    private fun active(on: Boolean) {
+        val t = SystemClock.elapsedRealtime()
+        if (on && !Repo.active) { inUseSince = t; lastTick = t }
+        if (!on && Repo.active && inUseSince > 0 && t - inUseSince > 150_000 && t - lastTick > 150_000) Repo.markFrozen()
+        if (!on) inUseSince = 0
+        Repo.setActive(on)
     }
 
     private fun locked() = (getSystemService(KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked
@@ -75,7 +92,7 @@ class PresenceService : Service() {
         Repo.onEvent = { kind, text -> alert(kind, text) }
         Repo.start()
         val pm = getSystemService(POWER_SERVICE) as PowerManager
-        Repo.setActive(pm.isInteractive && !locked())
+        active(pm.isInteractive && !locked())
         handler.postDelayed(tick, 60_000)
     }
 

@@ -37,6 +37,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.delay
 
 // Phone makers that block background apps unless "Autostart" is on.
@@ -170,6 +173,7 @@ fun Home() {
     var showSheet by remember { mutableStateOf(false) }
     var historyFor by remember { mutableStateOf<Person?>(null) }
     var showChecklist by remember { mutableStateOf(false) }
+    var showPreview by remember { mutableStateOf(false) }
 
     var photoFor by remember { mutableStateOf<String?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -186,10 +190,14 @@ fun Home() {
 
     Column(Modifier.fillMaxSize().systemBarsPadding().padding(20.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("claude", fontWeight = FontWeight.Bold, color = Color.Gray, modifier = Modifier.weight(1f))
-            Text(if (me.visible) "Sharing" else "Hidden", color = Color.Gray, fontSize = 13.sp)
-            Spacer(Modifier.width(8.dp))
-            Switch(checked = me.visible, onCheckedChange = { Repo.setVisible(it) })
+            Avatar(pfps[me.uid], MaterialTheme.colorScheme.primary, 40.dp) { profileFor = me }
+            TextButton(onClick = { profileFor = me }, modifier = Modifier.weight(1f)) {
+                Text(
+                    Repo.display(cur, me).ifBlank { Repo.name }, fontWeight = FontWeight.Bold, fontSize = 18.sp,
+                    color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            if (partner != null) TextButton(onClick = { showPreview = true }) { Text("👁 Preview") }
         }
         if (rooms.size > 1) {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -217,7 +225,7 @@ fun Home() {
                 Spacer(Modifier.height(8.dp))
                 Text("Code: $cur", color = Color.Gray)
             } else {
-                PartnerStatus(partner, nicks, pfps[partner.uid], now) { profileFor = partner }
+                PartnerStatus(partner, nicks, pfps[partner.uid], room.cats, now) { profileFor = partner }
                 if (partner.hist) TextButton(onClick = { historyFor = partner }) { Text("🕒 Activity history") }
             }
         }
@@ -231,7 +239,7 @@ fun Home() {
             }
             Spacer(Modifier.height(8.dp))
         }
-        val mine = listOf(me.tag, me.mood, me.body).filter { it.isNotBlank() }
+        val mine = room.cats.mapNotNull { c -> me.st[c.id]?.takeIf { it.isNotBlank() } }
         OutlinedButton(onClick = { showSheet = true }, modifier = Modifier.fillMaxWidth()) {
             Text(if (mine.isEmpty()) "Set my status (optional)" else "Me: " + mine.joinToString(" · "))
         }
@@ -239,7 +247,7 @@ fun Home() {
 
     if (showSheet) {
         ModalBottomSheet(onDismissRequest = { showSheet = false }) {
-            MySheet(cur, me, nicks, pfps[me.uid], room.options, onLeft = { showSheet = false }, onChecklist = { showSheet = false; showChecklist = true }) { profileFor = me }
+            MySheet(cur, me, nicks, pfps[me.uid], room.cats, onLeft = { showSheet = false }, onChecklist = { showSheet = false; showChecklist = true }) { profileFor = me }
         }
     }
     profileFor?.let { p ->
@@ -257,6 +265,25 @@ fun Home() {
         )
     }
     if (showChecklist) ChecklistDialog { showChecklist = false }
+    if (showPreview && partner != null) {
+        Dialog(onDismissRequest = { showPreview = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            Surface(Modifier.fillMaxSize()) {
+                Column(Modifier.fillMaxSize().systemBarsPadding().padding(20.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("What ${Repo.display(cur, partner)} sees", fontWeight = FontWeight.Bold, color = Color.Gray, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { showPreview = false }) { Text("Close") }
+                    }
+                    Column(
+                        Modifier.weight(1f).fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        PartnerStatus(me, nicks, pfps[me.uid], room.cats, now) {}
+                    }
+                }
+            }
+        }
+    }
     historyFor?.let { p -> HistoryDialog(p, Repo.display(cur, p)) { historyFor = null } }
     editNick?.let { p ->
         NickDialog(nicks[p.uid] ?: "", onDismiss = { editNick = null }) { Repo.setNick(p.uid, it); editNick = null }
@@ -286,7 +313,7 @@ fun Avatar(photo: String?, ring: Color, size: Dp, onClick: () -> Unit) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun PartnerStatus(p: Person, nicks: Map<String, String>, photo: String?, now: Long, onProfile: () -> Unit) {
+fun PartnerStatus(p: Person, nicks: Map<String, String>, photo: String?, cats: List<Cat>, now: Long, onProfile: () -> Unit) {
     val online = p.state(now).first
     val dot = when {
         !p.visible -> Color(0xFFFF9800)
@@ -302,7 +329,7 @@ fun PartnerStatus(p: Person, nicks: Map<String, String>, photo: String?, now: Lo
         }
         Spacer(Modifier.height(20.dp))
     }
-    val extras = if (p.visible) listOf(p.mood, p.tag, p.body).filter { it.isNotBlank() } else emptyList()
+    val extras = if (p.visible) cats.mapNotNull { c -> p.st[c.id]?.takeIf { it.isNotBlank() } } else emptyList()
     if (extras.isNotEmpty()) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
             extras.forEach { e ->
@@ -324,15 +351,25 @@ fun PartnerStatus(p: Person, nicks: Map<String, String>, photo: String?, now: Lo
         Spacer(Modifier.height(6.dp))
         Text(sub, color = Color.Gray, fontSize = 15.sp)
     }
+    if (p.pausedRecently(now)) {
+        Spacer(Modifier.height(10.dp))
+        Text(
+            "Their phone has been pausing the app, so this can lag. Ask them to open Setup checklist.",
+            color = Color.Gray, fontSize = 12.sp, textAlign = TextAlign.Center,
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MySheet(
-    cur: String, me: Person, nicks: Map<String, String>, myPhoto: String?, options: Map<String, List<Opt>>,
+    cur: String, me: Person, nicks: Map<String, String>, myPhoto: String?, cats: List<Cat>,
     onLeft: () -> Unit, onChecklist: () -> Unit, onProfile: () -> Unit,
 ) {
     var customFor by remember { mutableStateOf<String?>(null) }
+    var itemEdit by remember { mutableStateOf<Pair<String, Item>?>(null) }
+    var catEdit by remember { mutableStateOf<Cat?>(null) }
+    var newCat by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf(false) }
     var msg by remember(cur) { mutableStateOf(me.msg) }
     var adding by remember { mutableStateOf(false) }
@@ -346,7 +383,7 @@ fun MySheet(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("All optional. Tap again to remove.", color = Color.Gray, modifier = Modifier.weight(1f))
             TextButton(onClick = { editing = !editing }) { Text(if (editing) "Done" else "Edit") }
-            TextButton(onClick = { listOf("tag", "mood", "body").forEach { Repo.setField(it, "") } }) { Text("Clear all") }
+            TextButton(onClick = { Repo.clearStatuses() }) { Text("Clear all") }
         }
 
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -369,14 +406,15 @@ fun MySheet(
             if (me.msg.isNotBlank()) TextButton(onClick = { msg = ""; Repo.setField("msg", "") }) { Text("Remove") }
         }
 
-        listOf("tag" to "Doing", "mood" to "Mood", "body" to "Cycle").forEach { (sec, title) ->
-            val current = when (sec) { "tag" -> me.tag; "mood" -> me.mood; else -> me.body }
-            Section(
-                title, options[sec].orEmpty(), current, editing,
-                onDelete = { Repo.removeOption(sec, it.key) },
-                onCustom = { customFor = sec },
-            ) { Repo.setField(sec, it) }
+        cats.forEachIndexed { ci, c ->
+            CatSection(
+                c, me.st[c.id].orEmpty(), editing, first = ci == 0, last = ci == cats.lastIndex,
+                onCustom = { customFor = c.id },
+                onEditItem = { itemEdit = c.id to it },
+                onEditCat = { catEdit = c },
+            ) { Repo.setStatus(c.id, it) }
         }
+        if (editing) OutlinedButton(onClick = { newCat = true }) { Text("+ Add category") }
 
         Text("Theme", fontWeight = FontWeight.Bold)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -424,14 +462,14 @@ fun MySheet(
     if (leaving) {
         AlertDialog(
             onDismissRequest = { leaving = false },
-            title = { Text("Leave this connection?") },
-            text = { Text("Your status, photo, nickname and message are removed from code $cur on all your devices.") },
+            title = { Text("So you hate me?") },
+            text = { Text("Leaving stops sharing and removes your status, photo, nickname and message from this connection on all your devices.") },
             confirmButton = {
                 TextButton(onClick = { leaving = false; onLeft(); Repo.leave(cur) }) {
-                    Text("Leave", color = MaterialTheme.colorScheme.error)
+                    Text("Yes, I don't love you anymore", color = MaterialTheme.colorScheme.error)
                 }
             },
-            dismissButton = { TextButton(onClick = { leaving = false }) { Text("Cancel") } },
+            dismissButton = { TextButton(onClick = { leaving = false }) { Text("No, I still love you") } },
         )
     }
     if (showLink) {
@@ -448,12 +486,55 @@ fun MySheet(
             confirmButton = { TextButton(onClick = { showLink = false }) { Text("Done") } },
         )
     }
-    customFor?.let { sec ->
+    customFor?.let { cat ->
         NickDialog("", title = "New status", onDismiss = { customFor = null }) {
             val t = it.trim()
-            if (t.isNotBlank()) { Repo.addOption(sec, t); Repo.setField(sec, t) }
+            if (t.isNotBlank()) { Repo.addItem(cat, t); Repo.setStatus(cat, t) }
             customFor = null
         }
+    }
+    itemEdit?.let { (cat, item) ->
+        // Look the item up again so ◀ ▶ reflect the live order while the dialog stays open.
+        val c = cats.firstOrNull { it.id == cat }
+        val idx = c?.items?.indexOfFirst { it.id == item.id } ?: -1
+        var text by remember(item.id) { mutableStateOf(item.text) }
+        AlertDialog(
+            onDismissRequest = { itemEdit = null },
+            title = { Text("Edit status") },
+            text = {
+                Column {
+                    OutlinedTextField(text, { text = it }, singleLine = true)
+                    Row {
+                        TextButton(onClick = { Repo.moveItem(cat, item, -1) }, enabled = idx > 0) { Text("◀ Move left") }
+                        TextButton(onClick = { Repo.moveItem(cat, item, 1) }, enabled = c != null && idx in 0 until c.items.lastIndex) { Text("Move right ▶") }
+                    }
+                    TextButton(onClick = { Repo.deleteItem(cat, item); itemEdit = null }) { Text("🗑 Delete", color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            confirmButton = { TextButton(onClick = { Repo.renameItem(cat, item, text); itemEdit = null }) { Text("Save") } },
+            dismissButton = { TextButton(onClick = { itemEdit = null }) { Text("Close") } },
+        )
+    }
+    catEdit?.let { c ->
+        var name by remember(c.id) { mutableStateOf(c.name) }
+        var confirmDelete by remember(c.id) { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { catEdit = null },
+            title = { Text("Edit category") },
+            text = {
+                Column {
+                    OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true)
+                    TextButton(onClick = { if (confirmDelete) { Repo.deleteCat(c.id); catEdit = null } else confirmDelete = true }) {
+                        Text(if (confirmDelete) "Tap again to delete \"${c.name}\" and its statuses" else "🗑 Delete category", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { Repo.renameCat(c.id, name); catEdit = null }) { Text("Save") } },
+            dismissButton = { TextButton(onClick = { catEdit = null }) { Text("Cancel") } },
+        )
+    }
+    if (newCat) {
+        NickDialog("", title = "New category", onDismiss = { newCat = false }) { Repo.addCat(it); newCat = false }
     }
 }
 
@@ -475,22 +556,29 @@ fun ProfileDialog(title: String, hasPhoto: Boolean, onDismiss: () -> Unit, onPho
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun Section(
-    title: String, options: List<Opt>, current: String, editing: Boolean,
-    onDelete: (Opt) -> Unit, onCustom: () -> Unit, onPick: (String) -> Unit,
+fun CatSection(
+    c: Cat, current: String, editing: Boolean, first: Boolean, last: Boolean,
+    onCustom: () -> Unit, onEditItem: (Item) -> Unit, onEditCat: () -> Unit, onPick: (String) -> Unit,
 ) {
-    val x: (@Composable () -> Unit)? = if (editing) { { Text("✕") } } else null
-    Text(title, fontWeight = FontWeight.Bold)
+    val pencil: (@Composable () -> Unit)? = if (editing) { { Text("✏️", fontSize = 12.sp) } } else null
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(c.name, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+        if (editing) {
+            TextButton(onClick = { Repo.moveCat(c.id, -1) }, enabled = !first) { Text("↑") }
+            TextButton(onClick = { Repo.moveCat(c.id, 1) }, enabled = !last) { Text("↓") }
+            TextButton(onClick = onEditCat) { Text("✏️") }
+        }
+    }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        options.forEach { o ->
+        c.items.forEach { o ->
             FilterChip(
                 selected = !editing && current == o.text,
-                onClick = { if (editing) onDelete(o) else onPick(if (current == o.text) "" else o.text) },
+                onClick = { if (editing) onEditItem(o) else onPick(if (current == o.text) "" else o.text) },
                 label = { Text(o.text) },
-                trailingIcon = x,
+                trailingIcon = pencil,
             )
         }
-        if (!editing && current.isNotBlank() && options.none { it.text == current }) {
+        if (!editing && current.isNotBlank() && c.items.none { it.text == current }) {
             FilterChip(selected = true, onClick = { onPick("") }, label = { Text(current) })
         }
         if (!editing) FilterChip(selected = false, onClick = onCustom, label = { Text("+ Custom") })

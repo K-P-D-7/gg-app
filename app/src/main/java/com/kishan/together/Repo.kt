@@ -19,20 +19,29 @@ data class Person(
     val online: Boolean = false,
     val since: Long = 0,
     val lastSeen: Long = 0,
-    val tag: String = "",
-    val mood: String = "",
-    val body: String = "",
+    /** Chosen status per category id. */
+    val st: Map<String, String> = emptyMap(),
     val talk: Long = 0,
     val msg: String = "",
     val hist: Boolean = false,
     val devs: List<Dev> = emptyList(),
 )
 
-/** One of a person's devices. [beat] is refreshed every minute while the device is in use. */
-data class Dev(val on: Boolean, val since: Long, val last: Long, val beat: Long)
+/**
+ * One of a person's devices. [beat] is refreshed on every screen event and every minute while in use.
+ * [frz] is when this phone last caught itself being paused by the system while in use.
+ */
+data class Dev(val on: Boolean, val since: Long, val last: Long, val beat: Long, val frz: Long = 0)
 
-/** A device counts as online only if it said so AND checked in recently; a killed app can't leave someone stuck "online". */
-const val STALE_MS = 3 * 60_000L
+/**
+ * Some phones (Oppo/ColorOS) pause background apps while in use, so check-ins can stop for minutes even though
+ * the phone is on. "On" is trusted; a killed app is marked offline by the server, and this only catches
+ * a device that went completely silent.
+ */
+const val STALE_MS = 20 * 60_000L
+
+/** True if any of this person's devices caught the system pausing the app in the last day. */
+fun Person.pausedRecently(now: Long) = devs.any { it.frz > 0 && now - it.frz < 86_400_000L }
 
 private fun Dev.live(now: Long) = on && (beat == 0L || now - beat < STALE_MS)
 
@@ -50,17 +59,20 @@ fun Person.state(now: Long): Triple<Boolean, Long, Long> {
 /** One stretch of time a person was online. [end] is 0 while it's still going. */
 data class Session(val start: Long, val end: Long)
 
-data class Opt(val key: String, val text: String)
+data class Item(val id: String, val text: String, val o: Long)
+data class Cat(val id: String, val name: String, val o: Long, val items: List<Item>)
 
 /** Everything shown for one connection (shared code). */
 data class Room(
     val users: Map<String, Person> = emptyMap(),
     val nicks: Map<String, String> = emptyMap(),
     val pfps: Map<String, String> = emptyMap(),
-    val options: Map<String, List<Opt>> = emptyMap(),
+    val cats: List<Cat> = emptyList(),
 )
 
-/** Starting options for each status section; after the first run both phones share and edit them in Firebase. */
+private val DEFAULT_NAMES = mapOf("tag" to "Doing", "mood" to "Mood", "body" to "Cycle")
+
+/** Starting categories; after the first run both phones share and edit them in Firebase. */
 val DEFAULT_OPTIONS = linkedMapOf(
     "tag" to listOf("📚 Studying", "📱 Shorting", "📸 Reeling", "🎮 Gaming", "💼 Working", "🍽 Eating", "😴 Sleeping", "💬 Chatting"),
     "mood" to listOf("😊 Happy", "😡 Mad", "😢 Sad", "😞 Depressed", "😤 Hate you"),
@@ -70,8 +82,9 @@ val DEFAULT_OPTIONS = linkedMapOf(
 /**
  * Firebase layout:
  *   people/<uid>          name, rooms/<code>=true   (shared by all of one person's devices)
- *   rooms/<code>/users/<uid>   name, visible, tag, mood, body, msg, talk, dev/<deviceId>/{on, since, last}
- *   rooms/<code>/nicks, pfp, options
+ *   rooms/<code>/users/<uid>   name, st/<catId>, msg, talk, hist, dev/<deviceId>/{on, since, last, beat, frz}
+ *   rooms/<code>/cats/<catId>  name, o, items/<itemId>/{t, o}      (shared, editable by both)
+ *   rooms/<code>/nicks, pfp, history
  */
 object Repo {
     private lateinit var prefs: SharedPreferences
@@ -104,7 +117,6 @@ object Repo {
         // Older versions kept one code in "room"; it becomes the first connection.
         prefs.getString("room", null)?.let { old ->
             if (old.isNotBlank()) e.putStringSet("rooms", setOf(old)).putString("current", old)
-            if (old.isNotBlank() && !prefs.getBoolean("visible", true)) e.putStringSet("hidden", setOf(old))
             e.remove("room").remove("visible")
         }
         e.apply()
@@ -137,11 +149,17 @@ object Repo {
     private fun dev(room: String) = me(room).child("dev/$devId")
     private val cur get() = current.value
 
-    /** Hidden state is cached locally so a phone never reports "online" in a room you're hidden in, even before data loads. */
-    private fun hidden() = prefs.getStringSet("hidden", emptySet())!!
-    private fun visibleIn(room: String) = room !in hidden()
     private fun histRooms() = prefs.getStringSet("hist", emptySet())!!
     private fun histIn(room: String) = room in histRooms()
+
+    /** When the service last noticed the system pausing this app while the phone was in use (0 = never). */
+    val frozenAt get() = prefs.getLong("frozenAt", 0)
+    fun frozenRecently() = frozenAt > 0 && System.currentTimeMillis() - frozenAt < 86_400_000L
+
+    fun markFrozen() {
+        prefs.edit().putLong("frozenAt", System.currentTimeMillis()).putBoolean("done_bgactivity", false).apply()
+        for (room in rooms.value) dev(room).child("frz").setValue(ServerValue.TIMESTAMP)
+    }
 
     fun start() {
         if (uid.isBlank() || name.isBlank() || startedFor == uid) return
@@ -205,33 +223,30 @@ object Repo {
         watch(root.child("pfp"), ls) { s ->
             edit { r -> r.copy(pfps = s.children.associate { it.key!! to (it.getValue(String::class.java) ?: "") }) }
         }
-        watch(root.child("options"), ls) { s ->
-            if (!s.hasChild("seeded")) {
-                // Fixed keys, so both phones seeding at once write the same thing.
-                val seed = mutableMapOf<String, Any>("seeded" to true)
-                DEFAULT_OPTIONS.forEach { (sec, list) -> list.forEachIndexed { i, o -> seed["$sec/$i"] = o } }
-                s.ref.updateChildren(seed)
-                return@watch
-            }
-            edit { r ->
-                r.copy(options = DEFAULT_OPTIONS.keys.associateWith { sec ->
-                    s.child(sec).children.mapNotNull { c -> c.getValue(String::class.java)?.let { Opt(c.key!!, it) } }
-                })
-            }
+        watch(root.child("cats"), ls) { s ->
+            val cats = s.children.map { c ->
+                Cat(
+                    id = c.key!!,
+                    name = c.child("name").getValue(String::class.java) ?: "",
+                    o = c.child("o").getValue(Long::class.java) ?: 0,
+                    items = c.child("items").children.mapNotNull { i ->
+                        val t = i.child("t").getValue(String::class.java) ?: return@mapNotNull null
+                        Item(i.key!!, t, i.child("o").getValue(Long::class.java) ?: 0)
+                    }.sortedWith(compareBy({ it.o }, { it.id })),
+                )
+            }.sortedWith(compareBy({ it.o }, { it.id }))
+            edit { r -> r.copy(cats = cats) }
         }
+        migrateCats(root)
         watch(root.child("users"), ls) { s ->
             // A user with no name is a leftover from a device that already left; skip it.
             val map = s.children.filter { it.hasChild("name") }.associate { it.key!! to parse(it) }
             edit { r -> r.copy(users = map) }
-            map[uid]?.let {
-                syncHidden(room, !it.visible)
-                syncSet("hist", room, it.hist)
-            }
+            map[uid]?.let { syncSet("hist", room, it.hist) }
             val p = map.values.firstOrNull { it.uid != uid }
             if (room in loaded && p != null) {
                 val old = prevPartner[room]
                 if (p.talk != 0L && p.talk != (old?.talk ?: 0L)) onEvent?.invoke("talk", "${display(room, p)} wants to talk 💬")
-                if (old?.visible == true && !p.visible) onEvent?.invoke("off", "${display(room, p)} turned off their online status")
             }
             prevPartner[room] = p
             loaded += room
@@ -249,7 +264,29 @@ object Repo {
         prevPartner -= room
     }
 
-    private fun syncHidden(room: String, h: Boolean) = syncSet("hidden", room, h)
+    /**
+     * First run on a code: turn the old fixed lists (options/tag|mood|body) into editable categories.
+     * Fixed ids, so two phones doing it at once write the same thing; catsInit stops it re-running if every category is deleted later.
+     */
+    private fun migrateCats(root: DatabaseReference) {
+        root.child("catsInit").get().addOnSuccessListener { init ->
+            if (init.getValue(Boolean::class.java) == true) return@addOnSuccessListener
+            root.child("options").get().addOnSuccessListener { opts ->
+                val m = mutableMapOf<String, Any>("catsInit" to true)
+                DEFAULT_OPTIONS.keys.forEachIndexed { ci, cat ->
+                    m["cats/$cat/name"] = DEFAULT_NAMES.getValue(cat)
+                    m["cats/$cat/o"] = ci
+                    val old = opts.child(cat).children.mapNotNull { c -> c.getValue(String::class.java)?.let { c.key!! to it } }
+                    val items = if (opts.hasChild("seeded")) old else DEFAULT_OPTIONS.getValue(cat).mapIndexed { i, t -> "$i" to t }
+                    items.forEachIndexed { i, (id, t) ->
+                        m["cats/$cat/items/$id/t"] = t
+                        m["cats/$cat/items/$id/o"] = i
+                    }
+                }
+                root.updateChildren(m)
+            }
+        }
+    }
 
     private fun syncSet(key: String, room: String, inSet: Boolean) {
         val set = prefs.getStringSet(key, emptySet())!!
@@ -263,9 +300,9 @@ object Repo {
             uid = s.key!!,
             name = s.child("name").getValue(String::class.java) ?: "",
             visible = s.child("visible").getValue(Boolean::class.java) ?: true,
-            tag = s.child("tag").getValue(String::class.java) ?: "",
-            mood = s.child("mood").getValue(String::class.java) ?: "",
-            body = s.child("body").getValue(String::class.java) ?: "",
+            // Statuses live in st/<catId>; older versions kept the first three as plain tag/mood/body fields.
+            st = DEFAULT_OPTIONS.keys.associateWith { s.child(it).getValue(String::class.java) ?: "" }.filterValues { it.isNotBlank() } +
+                s.child("st").children.associate { it.key!! to (it.getValue(String::class.java) ?: "") }.filterValues { it.isNotBlank() },
             talk = s.child("talk").getValue(Long::class.java) ?: 0,
             msg = s.child("msg").getValue(String::class.java) ?: "",
             hist = s.child("hist").getValue(Boolean::class.java) ?: false,
@@ -284,6 +321,7 @@ object Repo {
                 since = it.child("since").getValue(Long::class.java).n(),
                 last = it.child("last").getValue(Long::class.java).n(),
                 beat = it.child("beat").getValue(Long::class.java).n(),
+                frz = it.child("frz").getValue(Long::class.java).n(),
             )
         })
     }
@@ -291,17 +329,16 @@ object Repo {
     /** If the connection drops while online, the server marks this device offline at once. */
     private fun armDisconnect(room: String) {
         val m: Map<String, Any> =
-            if (visibleIn(room) && localOnline) mapOf("on" to false, "last" to ServerValue.TIMESTAMP)
+            if (localOnline) mapOf("on" to false, "last" to ServerValue.TIMESTAMP)
             else mapOf("on" to false)
         dev(room).onDisconnect().updateChildren(m)
     }
 
     private fun pushPresence(room: String) {
         armDisconnect(room)
-        val on = visibleIn(room) && localOnline
-        // Clear the old single-device fields; presence now lives under dev/.
-        // "visible" is only written by the switch, so a freshly linked device can't un-hide you.
-        me(room).updateChildren(mapOf("name" to name, "online" to null, "since" to null, "lastSeen" to null))
+        val on = localOnline
+        // Clear the old single-device fields (presence lives under dev/). There's no Hidden any more, so always visible.
+        me(room).updateChildren(mapOf("name" to name, "visible" to true, "online" to null, "since" to null, "lastSeen" to null))
         val d = mutableMapOf<String, Any>("on" to on)
         if (on) d["beat"] = ServerValue.TIMESTAMP
         if (on && pushed.add(room)) d["since"] = ServerValue.TIMESTAMP
@@ -314,7 +351,6 @@ object Repo {
         val was = localOnline
         localOnline = on
         for (room in rooms.value) {
-            if (!visibleIn(room)) continue
             val m = mutableMapOf<String, Any>("on" to on)
             if (on) m["beat"] = ServerValue.TIMESTAMP
             if (on && !was) { m["since"] = ServerValue.TIMESTAMP; pushed += room }
@@ -329,7 +365,6 @@ object Repo {
     fun beat() {
         if (!localOnline) return
         for (room in rooms.value) {
-            if (!visibleIn(room)) continue
             dev(room).updateChildren(mapOf<String, Any>("on" to true, "beat" to ServerValue.TIMESTAMP))
             // Follow history being switched on/off from another of my devices.
             val s = sessions[room]
@@ -346,7 +381,7 @@ object Repo {
     private fun history(room: String, who: String = uid) = db.getReference("rooms/$room/history/$who")
 
     private fun startSession(room: String) {
-        if (!histIn(room) || !visibleIn(room)) return
+        if (!histIn(room)) return
         val ref = sessions[room] ?: history(room).push().also {
             sessions[room] = it
             it.updateChildren(mapOf<String, Any>("s" to ServerValue.TIMESTAMP))
@@ -390,22 +425,11 @@ object Repo {
                 }
                 val e = c.child("e").getValue(Long::class.java)
                 val b = c.child("b").getValue(Long::class.java) ?: start
-                val live = e == null && now() - b < STALE_MS
+                val live = e == null && now() - b < 3 * 60_000L
                 Session(start, if (live) 0 else e ?: b)
             }
             done(list.sortedByDescending { it.start })
         }
-    }
-
-    fun setVisible(v: Boolean) {
-        val room = cur
-        syncHidden(room, !v)
-        me(room).child("visible").setValue(v)
-        val m = mutableMapOf<String, Any>("on" to (v && localOnline))
-        if (v && localOnline) { m["since"] = ServerValue.TIMESTAMP; m["beat"] = ServerValue.TIMESTAMP }
-        armDisconnect(room)
-        dev(room).updateChildren(m)
-        if (v && localOnline) startSession(room) else endSession(room)
     }
 
     /** Joins (or creates) a shared code on this and all of this person's devices. */
@@ -435,7 +459,7 @@ object Repo {
             val n = if (t.isSuccessful) t.result.child("name").getValue(String::class.java) else null
             if (n.isNullOrBlank()) return@addOnCompleteListener done(false)
             prefs.edit().putString("uid", id).putString("name", n).putBoolean("migrated", true)
-                .putStringSet("rooms", emptySet()).putStringSet("hidden", emptySet()).putStringSet("hist", emptySet()).apply()
+                .putStringSet("rooms", emptySet()).putStringSet("hist", emptySet()).apply()
             done(true)
         }
     }
@@ -455,15 +479,70 @@ object Repo {
         if (b64 == null) ref.removeValue() else ref.setValue(b64)
     }
 
-    /** Adds a shared status option (both phones see it). Skips blanks and duplicates. */
-    fun addOption(section: String, text: String) {
-        val t = text.trim()
-        if (t.isBlank() || data.value[cur]?.options?.get(section).orEmpty().any { it.text == t }) return
-        db.getReference("rooms/$cur/options/$section").push().setValue(t)
+    private fun cats() = data.value[cur]?.cats.orEmpty()
+    private fun catsRef() = db.getReference("rooms/$cur/cats")
+
+    /** Sets (or clears, if blank) my status in one category. */
+    fun setStatus(cat: String, text: String) {
+        val m = mutableMapOf<String, Any?>("st/$cat" to text.trim().ifBlank { null })
+        if (cat in DEFAULT_OPTIONS) m[cat] = null // drop the old-style field
+        me(cur).updateChildren(m)
     }
 
-    fun removeOption(section: String, key: String) {
-        db.getReference("rooms/$cur/options/$section/$key").removeValue()
+    fun clearStatuses() {
+        val m = mutableMapOf<String, Any?>("st" to null)
+        DEFAULT_OPTIONS.keys.forEach { m[it] = null }
+        me(cur).updateChildren(m)
+    }
+
+    /** Adds an item to a category (both phones see it). Skips blanks and duplicates. */
+    fun addItem(cat: String, text: String) {
+        val t = text.trim()
+        val c = cats().firstOrNull { it.id == cat } ?: return
+        if (t.isBlank() || c.items.any { it.text == t }) return
+        catsRef().child("$cat/items").push().setValue(mapOf("t" to t, "o" to (c.items.maxOfOrNull { it.o } ?: -1L) + 1))
+    }
+
+    /** Renames an item, and moves anyone who had the old text selected over to the new text. */
+    fun renameItem(cat: String, item: Item, text: String) {
+        val t = text.trim()
+        if (t.isBlank() || t == item.text) return
+        val m = mutableMapOf<String, Any?>("cats/$cat/items/${item.id}/t" to t)
+        data.value[cur]?.users?.values?.forEach { u -> if (u.st[cat] == item.text) m["users/${u.uid}/st/$cat"] = t }
+        db.getReference("rooms/$cur").updateChildren(m)
+    }
+
+    fun deleteItem(cat: String, item: Item) = catsRef().child("$cat/items/${item.id}").removeValue()
+
+    /** Moves an item one place earlier (-1) or later (+1) and renumbers the whole category. */
+    fun moveItem(cat: String, item: Item, dir: Int) {
+        val list = cats().firstOrNull { it.id == cat }?.items?.toMutableList() ?: return
+        val i = list.indexOfFirst { it.id == item.id }
+        val j = i + dir
+        if (i < 0 || j !in list.indices) return
+        list.add(j, list.removeAt(i))
+        catsRef().child("$cat/items").updateChildren(list.mapIndexed { n, it -> "${it.id}/o" to n }.toMap())
+    }
+
+    fun addCat(name: String) {
+        val n = name.trim()
+        if (n.isBlank()) return
+        catsRef().push().setValue(mapOf("name" to n, "o" to (cats().maxOfOrNull { it.o } ?: -1L) + 1))
+    }
+
+    fun renameCat(cat: String, name: String) {
+        if (name.isNotBlank()) catsRef().child("$cat/name").setValue(name.trim())
+    }
+
+    fun deleteCat(cat: String) = catsRef().child(cat).removeValue()
+
+    fun moveCat(cat: String, dir: Int) {
+        val list = cats().toMutableList()
+        val i = list.indexOfFirst { it.id == cat }
+        val j = i + dir
+        if (i < 0 || j !in list.indices) return
+        list.add(j, list.removeAt(i))
+        catsRef().updateChildren(list.mapIndexed { n, it -> "${it.id}/o" to n }.toMap())
     }
 
     fun setTheme(name: String) {
