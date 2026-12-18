@@ -65,6 +65,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (Repo.configured) askPermissions()
+        if (intent?.getBooleanExtra("chat", false) == true) Repo.openChat.value = true
         setContent {
             val theme by Repo.theme.collectAsState()
             MaterialTheme(colorScheme = THEMES[theme] ?: darkColorScheme()) {
@@ -94,8 +95,19 @@ class MainActivity : ComponentActivity() {
         if (openAutostart(this)) Toast.makeText(this, "Turn ON claude here, then come back", Toast.LENGTH_LONG).show()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.getBooleanExtra("chat", false)) Repo.openChat.value = true
+    }
+
+    override fun onPause() {
+        Repo.foreground.value = false
+        super.onPause()
+    }
+
     override fun onResume() {
         super.onResume()
+        Repo.foreground.value = true
         if (Repo.configured) PresenceService.start(this)
     }
 }
@@ -174,6 +186,10 @@ fun Home() {
     var historyFor by remember { mutableStateOf<Person?>(null) }
     var showChecklist by remember { mutableStateOf(false) }
     var showPreview by remember { mutableStateOf(false) }
+    var hideAsk by remember { mutableStateOf(false) }
+    val openChat by Repo.openChat.collectAsState()
+    val chats by Chat.msgs.collectAsState()
+    val fg by Repo.foreground.collectAsState()
 
     var photoFor by remember { mutableStateOf<String?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -197,7 +213,18 @@ fun Home() {
                     color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.fillMaxWidth(),
                 )
             }
-            if (partner != null) TextButton(onClick = { showPreview = true }) { Text("👁 Preview") }
+            val hidden = me.hidden(now)
+            TextButton(onClick = {
+                when {
+                    hidden -> hideAsk = true
+                    now < me.canHideAt() -> Toast.makeText(
+                        ctx, "You can turn it off again at ${java.text.SimpleDateFormat("EEE h:mm a", java.util.Locale.getDefault()).format(java.util.Date(me.canHideAt()))}",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    else -> hideAsk = true
+                }
+            }) { Text(if (hidden) "⚫ Off" else "🟢 Active", fontSize = 13.sp) }
+            if (partner != null) TextButton(onClick = { showPreview = true }) { Text("👁") }
         }
         if (rooms.size > 1) {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -226,16 +253,22 @@ fun Home() {
                 Text("Code: $cur", color = Color.Gray)
             } else {
                 PartnerStatus(partner, nicks, pfps[partner.uid], room.cats, now) { profileFor = partner }
+                LaunchedEffect(partner.msgAt, fg) { if (fg) Repo.markMsgSeen(partner) }
                 if (partner.hist) TextButton(onClick = { historyFor = partner }) { Text("🕒 Activity history") }
             }
         }
 
         if (partner != null) {
-            Button(onClick = {
+            val unread = chats[cur].orEmpty().count { it.from != Repo.uid && it.seen == 0L }
+            Button(onClick = { Repo.openChat.value = true }, modifier = Modifier.fillMaxWidth().height(52.dp)) {
+                Text(if (unread > 0) "💬 Chat  ($unread new)" else "💬 Chat")
+            }
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(onClick = {
                 Repo.talk()
                 Toast.makeText(ctx, "Sent! ${Repo.display(cur, partner)} will get a notification", Toast.LENGTH_SHORT).show()
-            }, modifier = Modifier.fillMaxWidth().height(52.dp)) {
-                Text("💬 I want to talk")
+            }, modifier = Modifier.fillMaxWidth()) {
+                Text("🙋 I want to talk")
             }
             Spacer(Modifier.height(8.dp))
         }
@@ -265,6 +298,28 @@ fun Home() {
         )
     }
     if (showChecklist) ChecklistDialog { showChecklist = false }
+    if (openChat && partner != null) ChatScreen(cur) { Repo.openChat.value = false }
+    if (hideAsk) {
+        val hidden = me.hidden(now)
+        AlertDialog(
+            onDismissRequest = { hideAsk = false },
+            title = { Text(if (hidden) "Your active status is off" else "Turn off your active status?") },
+            text = {
+                Text(
+                    if (hidden) "It turns back on by itself at ${java.text.SimpleDateFormat("h:mm a", java.util.Locale.getDefault()).format(java.util.Date(me.hiddenUntil()))}. After that it can't be turned off for 24 hours."
+                    else "It turns back on by itself after 1 hour, and then can't be turned off again for 24 hours. ${partner?.let { Repo.display(cur, it) } ?: "They"} will get a notification."
+                )
+            },
+            confirmButton = {
+                if (hidden) TextButton(onClick = { Repo.unhide(); hideAsk = false }) { Text("Turn it back on now") }
+                else TextButton(onClick = {
+                    if (!Repo.hide()) Toast.makeText(ctx, "Can't turn it off right now", Toast.LENGTH_SHORT).show()
+                    hideAsk = false
+                }) { Text("I hate you (turn off status)", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { hideAsk = false }) { Text(if (hidden) "Close" else "I love you (cancel)") } },
+        )
+    }
     if (showPreview && partner != null) {
         Dialog(onDismissRequest = { showPreview = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
             Surface(Modifier.fillMaxSize()) {
@@ -316,7 +371,7 @@ fun Avatar(photo: String?, ring: Color, size: Dp, onClick: () -> Unit) {
 fun PartnerStatus(p: Person, nicks: Map<String, String>, photo: String?, cats: List<Cat>, now: Long, onProfile: () -> Unit) {
     val online = p.state(now).first
     val dot = when {
-        !p.visible -> Color(0xFFFF9800)
+        !p.visible || p.hidden(now) -> Color(0xFFFF9800)
         online -> Color(0xFF2ECC71)
         else -> Color(0xFF666666)
     }
@@ -329,7 +384,7 @@ fun PartnerStatus(p: Person, nicks: Map<String, String>, photo: String?, cats: L
         }
         Spacer(Modifier.height(20.dp))
     }
-    val extras = if (p.visible) cats.mapNotNull { c -> p.st[c.id]?.takeIf { it.isNotBlank() } } else emptyList()
+    val extras = if (p.visible && !p.hidden(now)) cats.mapNotNull { c -> p.st[c.id]?.takeIf { it.isNotBlank() } } else emptyList()
     if (extras.isNotEmpty()) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
             extras.forEach { e ->
@@ -370,6 +425,7 @@ fun MySheet(
     var itemEdit by remember { mutableStateOf<Pair<String, Item>?>(null) }
     var catEdit by remember { mutableStateOf<Cat?>(null) }
     var newCat by remember { mutableStateOf(false) }
+    var myHistory by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf(false) }
     var msg by remember(cur) { mutableStateOf(me.msg) }
     var adding by remember { mutableStateOf(false) }
@@ -393,6 +449,7 @@ fun MySheet(
             }
             Switch(checked = me.hist, onCheckedChange = { Repo.setHistory(it) })
         }
+        if (me.hist) TextButton(onClick = { myHistory = true }) { Text("🕒 My activity history") }
 
         Text("Display a message", fontWeight = FontWeight.Bold)
         OutlinedTextField(
@@ -401,9 +458,18 @@ fun MySheet(
             modifier = Modifier.fillMaxWidth(),
         )
         Row {
-            Button(onClick = { Repo.setField("msg", msg.trim()) }, enabled = msg.trim() != me.msg) { Text("Show") }
+            Button(onClick = { Repo.setMsg(msg) }, enabled = msg.trim() != me.msg) { Text("Show") }
             Spacer(Modifier.width(8.dp))
-            if (me.msg.isNotBlank()) TextButton(onClick = { msg = ""; Repo.setField("msg", "") }) { Text("Remove") }
+            if (me.msg.isNotBlank()) TextButton(onClick = { msg = ""; Repo.setMsg("") }) { Text("Remove") }
+        }
+        if (me.msg.isNotBlank()) {
+            // ✓ sent · ✓✓ delivered · blue ✓✓ seen
+            val t = java.text.SimpleDateFormat("h:mm a", java.util.Locale.getDefault())
+            when {
+                me.msgAt > 0 && me.msgSeen >= me.msgAt -> Text("✓✓ Seen ${t.format(java.util.Date(me.msgSeen))}", color = Color(0xFF53BDEB), fontSize = 13.sp)
+                me.msgAt > 0 && me.msgDel >= me.msgAt -> Text("✓✓ Delivered", color = Color.Gray, fontSize = 13.sp)
+                else -> Text("✓ Sent", color = Color.Gray, fontSize = 13.sp)
+            }
         }
 
         cats.forEachIndexed { ci, c ->
@@ -533,6 +599,7 @@ fun MySheet(
             dismissButton = { TextButton(onClick = { catEdit = null }) { Text("Cancel") } },
         )
     }
+    if (myHistory) HistoryDialog(me, "Me") { myHistory = false }
     if (newCat) {
         NickDialog("", title = "New category", onDismiss = { newCat = false }) { Repo.addCat(it); newCat = false }
     }
@@ -602,6 +669,7 @@ fun status(p: Person, now: Long): Pair<String, String> {
     val (online, since, lastSeen) = p.state(now)
     return when {
         !p.visible -> "Hidden" to "Turned off their online status"
+        p.hidden(now) -> "Hidden" to "Turned off their active status · back on at ${java.text.SimpleDateFormat("h:mm a", java.util.Locale.getDefault()).format(java.util.Date(p.hiddenUntil()))}"
         online -> "Online" to "for ${dur(now - since)}"
         lastSeen == 0L -> "Offline" to ""
         else -> "Offline" to "Last online ${ago(now - lastSeen)} · was on for ${dur(lastSeen - since)}"

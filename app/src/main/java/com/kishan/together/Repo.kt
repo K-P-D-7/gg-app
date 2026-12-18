@@ -23,6 +23,13 @@ data class Person(
     val st: Map<String, String> = emptyMap(),
     val talk: Long = 0,
     val msg: String = "",
+    /** When [msg] was set, and when it reached / was seen on the partner's phone. */
+    val msgAt: Long = 0,
+    val msgDel: Long = 0,
+    val msgSeen: Long = 0,
+    /** Active status turned off at [hideAt]; it comes back on at [hideEnd] (early) or an hour later. */
+    val hideAt: Long = 0,
+    val hideEnd: Long = 0,
     val hist: Boolean = false,
     val devs: List<Dev> = emptyList(),
 )
@@ -39,6 +46,17 @@ data class Dev(val on: Boolean, val since: Long, val last: Long, val beat: Long,
  * a device that went completely silent.
  */
 const val STALE_MS = 20 * 60_000L
+
+const val HIDE_MS = 60 * 60_000L
+const val HIDE_COOLDOWN_MS = 24 * 60 * 60_000L
+
+/** When this person's active status comes back on (0 if it was never turned off). */
+fun Person.hiddenUntil() = if (hideAt == 0L) 0L else if (hideEnd > 0) minOf(hideEnd, hideAt + HIDE_MS) else hideAt + HIDE_MS
+
+fun Person.hidden(now: Long) = hideAt > 0 && now >= hideAt && now < hiddenUntil()
+
+/** Earliest time this person may turn their active status off again: 24 hours after it came back on. */
+fun Person.canHideAt() = if (hideAt == 0L) 0L else hiddenUntil() + HIDE_COOLDOWN_MS
 
 /** True if any of this person's devices caught the system pausing the app in the last day. */
 fun Person.pausedRecently(now: Long) = devs.any { it.frz > 0 && now - it.frz < 86_400_000L }
@@ -95,6 +113,10 @@ object Repo {
     val data = MutableStateFlow<Map<String, Room>>(emptyMap())
     /** False while this phone has no connection to the server, so what's shown may be out of date. */
     val connected = MutableStateFlow(true)
+    /** True while the app's screen is open (not just the background service). */
+    val foreground = MutableStateFlow(false)
+    /** Set when a notification asks to open the chat. */
+    val openChat = MutableStateFlow(false)
     val theme by lazy { MutableStateFlow(prefs.getString("theme", "Lavender")!!) }
     var onEvent: ((String, String) -> Unit)? = null
 
@@ -107,6 +129,9 @@ object Repo {
     private val pushed = mutableSetOf<String>()
     private val prevPartner = mutableMapOf<String, Person?>()
     private val sessions = mutableMapOf<String, DatabaseReference>()
+    private val prevHidden = mutableMapOf<String, Boolean>()
+    private val prevPfp = mutableMapOf<String, Map<String, String>>()
+    private val prevNicks = mutableMapOf<String, Map<String, String>>()
     val active get() = localOnline
 
     fun init(ctx: Context) {
@@ -187,7 +212,7 @@ object Repo {
         attached.keys.toList().forEach(::detach)
     }
 
-    private fun watch(ref: DatabaseReference, into: MutableList<Pair<DatabaseReference, ValueEventListener>>, block: (DataSnapshot) -> Unit) {
+    internal fun watch(ref: DatabaseReference, into: MutableList<Pair<DatabaseReference, ValueEventListener>>, block: (DataSnapshot) -> Unit) {
         val l = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) = block(snapshot)
             override fun onCancelled(error: DatabaseError) {}
@@ -218,10 +243,16 @@ object Repo {
         fun edit(f: (Room) -> Room) = data.update { it + (room to f(it[room] ?: Room())) }
 
         watch(root.child("nicks"), ls) { s ->
-            edit { r -> r.copy(nicks = s.children.associate { it.key!! to (it.getValue(String::class.java) ?: "") }) }
+            val m = s.children.associate { it.key!! to (it.getValue(String::class.java) ?: "") }
+            edit { r -> r.copy(nicks = m) }
+            prevNicks[room]?.let { old -> changedBy(room, "nickBy", old, m) { who, by -> "$by changed ${if (who == uid) "your" else "their"} nickname to \"${m[who].orEmpty().ifBlank { "(none)" }}\"" } }
+            prevNicks[room] = m
         }
         watch(root.child("pfp"), ls) { s ->
-            edit { r -> r.copy(pfps = s.children.associate { it.key!! to (it.getValue(String::class.java) ?: "") }) }
+            val m = s.children.associate { it.key!! to (it.getValue(String::class.java) ?: "") }
+            edit { r -> r.copy(pfps = m) }
+            prevPfp[room]?.let { old -> changedBy(room, "pfpBy", old, m) { who, by -> "$by changed ${if (who == uid) "your" else "their"} photo" } }
+            prevPfp[room] = m
         }
         watch(root.child("cats"), ls) { s ->
             val cats = s.children.map { c ->
@@ -238,18 +269,21 @@ object Repo {
             edit { r -> r.copy(cats = cats) }
         }
         migrateCats(root)
+        Chat.attach(room, root, ls)
         watch(root.child("users"), ls) { s ->
             // A user with no name is a leftover from a device that already left; skip it.
             val map = s.children.filter { it.hasChild("name") }.associate { it.key!! to parse(it) }
             edit { r -> r.copy(users = map) }
             map[uid]?.let { syncSet("hist", room, it.hist) }
             val p = map.values.firstOrNull { it.uid != uid }
-            if (room in loaded && p != null) {
-                val old = prevPartner[room]
-                if (p.talk != 0L && p.talk != (old?.talk ?: 0L)) onEvent?.invoke("talk", "${display(room, p)} wants to talk 💬")
+            if (room in loaded && p != null) prevPartner[room]?.let { old -> notifyChanges(room, old, p) }
+            // Tell the partner their displayed message reached this phone.
+            if (p != null && p.msg.isNotBlank() && p.msgAt > 0 && p.msgDel < p.msgAt) {
+                root.child("users/${p.uid}/msgDel").setValue(ServerValue.TIMESTAMP)
             }
             prevPartner[room] = p
             loaded += room
+            checkHides()
         }
         pushPresence(room)
     }
@@ -262,6 +296,9 @@ object Repo {
         loaded -= room
         pushed -= room
         prevPartner -= room
+        prevPfp -= room
+        prevNicks -= room
+        Chat.detach(room)
     }
 
     /**
@@ -288,6 +325,83 @@ object Repo {
         }
     }
 
+    private fun notifyChanges(room: String, old: Person, p: Person) {
+        val n = display(room, p)
+        fun say(text: String) = onEvent?.invoke("change", text)
+        if (p.talk != 0L && p.talk != old.talk) onEvent?.invoke("talk", "$n wants to talk 💬")
+        if (p.msgAt != old.msgAt || p.msg != old.msg) {
+            if (p.msg.isNotBlank()) say("$n: \"${p.msg}\"") else if (old.msg.isNotBlank()) say("$n removed their message")
+        }
+        val cats = data.value[room]?.cats.orEmpty()
+        for (id in (old.st.keys + p.st.keys)) {
+            val a = old.st[id].orEmpty()
+            val b = p.st[id].orEmpty()
+            if (a == b) continue
+            val cat = cats.firstOrNull { it.id == id }?.name ?: "status"
+            say(if (b.isNotBlank()) "$n: $b" else "$n cleared their $cat status")
+        }
+        if (p.name != old.name && old.name.isNotBlank()) say("${old.name} changed their name to ${p.name}")
+    }
+
+    /** Notifies about a photo/nickname change made by the other person (who did it is kept in rooms/<code>/<byKey>/<uid>). */
+    private fun changedBy(room: String, byKey: String, old: Map<String, String>, new: Map<String, String>, text: (String, String) -> String) {
+        for (who in old.keys + new.keys) {
+            if (old[who] == new[who]) continue
+            db.getReference("rooms/$room/$byKey/$who").get().addOnSuccessListener { s ->
+                val by = s.getValue(String::class.java) ?: return@addOnSuccessListener
+                if (by == uid) return@addOnSuccessListener
+                val byName = data.value[room]?.users?.get(by)?.let { display(room, it) } ?: return@addOnSuccessListener
+                onEvent?.invoke("change", text(who, byName))
+            }
+        }
+    }
+
+    /**
+     * Active status is computed from hideAt/hideEnd, so it switches back on by itself after an hour without anyone writing.
+     * Called on every data change and every minute by the service, to notify when it flips.
+     */
+    fun checkHides() {
+        val now = now()
+        for ((room, r) in data.value) {
+            for (p in r.users.values) {
+                val key = "$room/${p.uid}"
+                val h = p.hidden(now)
+                val was = prevHidden[key]
+                prevHidden[key] = h
+                if (was == null || was == h || room !in loaded) continue
+                val n = display(room, p)
+                when {
+                    p.uid == uid && !h -> onEvent?.invoke("change", "Your active status is back on")
+                    p.uid == uid && h -> endSession(room)
+                    h -> onEvent?.invoke("change", "$n turned off their active status 💔 (back on in 1 hour)")
+                    else -> onEvent?.invoke("change", "$n's active status is back on")
+                }
+            }
+        }
+    }
+
+    private fun meIn(room: String) = data.value[room]?.users?.get(uid)
+    private fun hiddenIn(room: String) = meIn(room)?.hidden(now()) == true
+
+    /** Turns my active status off in the current connection for one hour. Refused during the 24-hour cooldown. */
+    fun hide(): Boolean {
+        val m = meIn(cur) ?: return false
+        if (m.hidden(now()) || now() < m.canHideAt()) return false
+        me(cur).updateChildren(mapOf("hideAt" to ServerValue.TIMESTAMP, "hideEnd" to null))
+        endSession(cur)
+        return true
+    }
+
+    /** Turns my active status back on early. */
+    fun unhide() = me(cur).child("hideEnd").setValue(ServerValue.TIMESTAMP)
+
+    /** Marks the partner's displayed message as seen (called while it's on screen). */
+    fun markMsgSeen(p: Person) {
+        if (p.msg.isNotBlank() && p.msgAt > 0 && p.msgSeen < p.msgAt) {
+            db.getReference("rooms/$cur/users/${p.uid}/msgSeen").setValue(ServerValue.TIMESTAMP)
+        }
+    }
+
     private fun syncSet(key: String, room: String, inSet: Boolean) {
         val set = prefs.getStringSet(key, emptySet())!!
         if (inSet != (room in set)) prefs.edit().putStringSet(key, if (inSet) set + room else set - room).apply()
@@ -305,6 +419,11 @@ object Repo {
                 s.child("st").children.associate { it.key!! to (it.getValue(String::class.java) ?: "") }.filterValues { it.isNotBlank() },
             talk = s.child("talk").getValue(Long::class.java) ?: 0,
             msg = s.child("msg").getValue(String::class.java) ?: "",
+            msgAt = s.child("msgAt").getValue(Long::class.java) ?: 0,
+            msgDel = s.child("msgDel").getValue(Long::class.java) ?: 0,
+            msgSeen = s.child("msgSeen").getValue(Long::class.java) ?: 0,
+            hideAt = s.child("hideAt").getValue(Long::class.java) ?: 0,
+            hideEnd = s.child("hideEnd").getValue(Long::class.java) ?: 0,
             hist = s.child("hist").getValue(Boolean::class.java) ?: false,
         )
         if (devs.isEmpty()) {
@@ -381,7 +500,7 @@ object Repo {
     private fun history(room: String, who: String = uid) = db.getReference("rooms/$room/history/$who")
 
     private fun startSession(room: String) {
-        if (!histIn(room)) return
+        if (!histIn(room) || hiddenIn(room)) return
         val ref = sessions[room] ?: history(room).push().also {
             sessions[room] = it
             it.updateChildren(mapOf<String, Any>("s" to ServerValue.TIMESTAMP))
@@ -446,7 +565,7 @@ object Repo {
         val others = data.value[room]?.users?.keys.orEmpty() - uid
         val ref = db.getReference("rooms/$room")
         if (others.isEmpty()) ref.removeValue()
-        else ref.updateChildren(mapOf("users/$uid" to null, "nicks/$uid" to null, "pfp/$uid" to null, "history/$uid" to null))
+        else ref.updateChildren(mapOf("users/$uid" to null, "nicks/$uid" to null, "pfp/$uid" to null, "history/$uid" to null, "nickBy/$uid" to null, "pfpBy/$uid" to null))
         person().child("rooms/$room").removeValue()
         setRooms(rooms.value - room)
     }
@@ -468,14 +587,25 @@ object Repo {
         if (value.isBlank()) me(cur).child(key).removeValue() else me(cur).child(key).setValue(value)
     }
 
+    /** Sets the displayed message; resets its delivered/seen ticks. */
+    fun setMsg(text: String) {
+        val t = text.trim()
+        me(cur).updateChildren(
+            if (t.isBlank()) mapOf("msg" to null, "msgAt" to null, "msgDel" to null, "msgSeen" to null)
+            else mapOf("msg" to t, "msgAt" to ServerValue.TIMESTAMP, "msgDel" to null, "msgSeen" to null)
+        )
+    }
+
     fun setNick(uid: String, nick: String) {
         val ref = db.getReference("rooms/$cur/nicks/$uid")
+        db.getReference("rooms/$cur/nickBy/$uid").setValue(Repo.uid)
         if (nick.isBlank()) ref.removeValue() else ref.setValue(nick.trim())
     }
 
     /** Either person can set either photo; the latest write wins. Null removes it. */
     fun setPfp(uid: String, b64: String?) {
         val ref = db.getReference("rooms/$cur/pfp/$uid")
+        db.getReference("rooms/$cur/pfpBy/$uid").setValue(Repo.uid)
         if (b64 == null) ref.removeValue() else ref.setValue(b64)
     }
 

@@ -32,6 +32,7 @@ class PresenceService : Service() {
             if (inUse && Repo.active && inUseSince > 0 && t - lastTick > 150_000) Repo.markFrozen()
             if (inUse) lastTick = t
             if (inUse != Repo.active) active(inUse) else Repo.beat()
+            Repo.checkHides()
             handler.postDelayed(this, 60_000)
         }
     }
@@ -66,6 +67,8 @@ class PresenceService : Service() {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel("running", "Running", NotificationManager.IMPORTANCE_MIN))
         nm.createNotificationChannel(NotificationChannel("alerts", "Alerts", NotificationManager.IMPORTANCE_HIGH))
+        nm.createNotificationChannel(NotificationChannel("chat", "Chat messages", NotificationManager.IMPORTANCE_HIGH))
+        nm.createNotificationChannel(NotificationChannel("change", "Status & profile changes", NotificationManager.IMPORTANCE_HIGH))
         nm.createNotificationChannel(NotificationChannel("talk", "Wants to talk", NotificationManager.IMPORTANCE_HIGH).apply {
             enableVibration(true)
             vibrationPattern = longArrayOf(0, 300, 150, 300, 150, 300)
@@ -103,8 +106,13 @@ class PresenceService : Service() {
     }
 
     private fun alert(kind: String, text: String) {
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val n = NotificationCompat.Builder(this, if (kind == "talk") "talk" else "alerts")
+        val intent = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        if (kind == "chat") intent.putExtra("chat", true)
+        val open = PendingIntent.getActivity(
+            this, if (kind == "chat") 1 else 0, intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val n = NotificationCompat.Builder(this, when (kind) { "talk" -> "talk"; "chat" -> "chat"; "change" -> "change"; else -> "alerts" })
             .setSmallIcon(android.R.drawable.presence_online)
             .setContentTitle(text)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
