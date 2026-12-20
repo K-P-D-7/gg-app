@@ -107,14 +107,19 @@ fun SetupCard(onOpen: () -> Unit) {
     val ctx = LocalContext.current
     var left by remember { mutableIntStateOf(0) }
     LaunchedEffect(Unit) { while (true) { left = stepsLeft(ctx); delay(2000) } }
-    if (left == 0) return
+    // Closed with ✕: stays away unless the phone is caught pausing the app again afterwards.
+    var closedAt by remember { mutableLongStateOf(Repo.setupCardClosedAt) }
+    if (left == 0 || closedAt > Repo.frozenAt) return
     Card(Modifier.fillMaxWidth()) {
-        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.padding(start = 16.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 "Finish setup so your status stays accurate ($left ${if (left == 1) "step" else "steps"} left)",
                 modifier = Modifier.weight(1f),
             )
             TextButton(onClick = onOpen) { Text("Open") }
+            IconButton(onClick = { Repo.closeSetupCard(); closedAt = Repo.setupCardClosedAt }) {
+                Icon(Ic.close, "Close", modifier = Modifier.size(18.dp))
+            }
         }
     }
 }

@@ -406,12 +406,18 @@ fun PartnerStatus(p: Person, nicks: Map<String, String>, photo: String?, cats: L
         Spacer(Modifier.height(6.dp))
         Text(sub, color = Color.Gray, fontSize = 15.sp)
     }
-    if (p.pausedRecently(now)) {
+    var closedAt by remember(p.uid) { mutableLongStateOf(Repo.pauseNoteClosedAt(p.uid)) }
+    if (p.pausedRecently(now) && p.devs.maxOf { it.frz } > closedAt) {
         Spacer(Modifier.height(10.dp))
-        Text(
-            "Their phone has been pausing the app, so this can lag. Ask them to open Setup checklist.",
-            color = Color.Gray, fontSize = 12.sp, textAlign = TextAlign.Center,
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "Their phone has been pausing the app, so this can lag. Ask them to open Setup checklist.",
+                color = Color.Gray, fontSize = 12.sp, textAlign = TextAlign.Center, modifier = Modifier.weight(1f, fill = false),
+            )
+            IconButton(onClick = { Repo.closePauseNote(p.uid); closedAt = Repo.pauseNoteClosedAt(p.uid) }) {
+                Icon(Ic.close, "Close", tint = Color.Gray, modifier = Modifier.size(18.dp))
+            }
+        }
     }
 }
 

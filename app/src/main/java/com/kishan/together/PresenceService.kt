@@ -29,8 +29,11 @@ class PresenceService : Service() {
         override fun run() {
             val inUse = (getSystemService(POWER_SERVICE) as PowerManager).isInteractive && !locked()
             val t = SystemClock.elapsedRealtime()
-            if (inUse && Repo.active && inUseSince > 0 && t - lastTick > 150_000) Repo.markFrozen()
-            if (inUse) lastTick = t
+            val up = SystemClock.uptimeMillis()
+            // A real pause: over 2.5 min without a tick while in use, and the phone was awake the whole gap
+            // (uptime stops during sleep, so a sleeping phone or a late screen-off event doesn't count).
+            if (inUse && Repo.active && inUseSince > 0 && t - lastTick > 150_000 && (up - lastTickUp) > (t - lastTick) * 9 / 10) Repo.markFrozen()
+            if (inUse) { lastTick = t; lastTickUp = up }
             if (inUse != Repo.active) active(inUse) else Repo.beat()
             Repo.checkHides()
             handler.postDelayed(this, 60_000)
@@ -40,8 +43,8 @@ class PresenceService : Service() {
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
             when (i.action) {
-                Intent.ACTION_USER_PRESENT -> active(true)
-                Intent.ACTION_SCREEN_ON -> if (!locked()) active(true)
+                Intent.ACTION_USER_PRESENT -> { resetWatch(); active(true) }
+                Intent.ACTION_SCREEN_ON -> { resetWatch(); if (!locked()) active(true) }
                 Intent.ACTION_SCREEN_OFF -> active(false)
             }
         }
@@ -51,11 +54,17 @@ class PresenceService : Service() {
     // If it didn't fire for over 2.5 minutes of continuous use, the system paused (froze) this app.
     private var inUseSince = 0L
     private var lastTick = 0L
+    private var lastTickUp = 0L
+
+    /** The screen just came on, so any gap before now was the phone being off, not a pause. */
+    private fun resetWatch() {
+        inUseSince = SystemClock.elapsedRealtime()
+        lastTick = inUseSince
+        lastTickUp = SystemClock.uptimeMillis()
+    }
 
     private fun active(on: Boolean) {
-        val t = SystemClock.elapsedRealtime()
-        if (on && !Repo.active) { inUseSince = t; lastTick = t }
-        if (!on && Repo.active && inUseSince > 0 && t - inUseSince > 150_000 && t - lastTick > 150_000) Repo.markFrozen()
+        if (on && !Repo.active) resetWatch()
         if (!on) inUseSince = 0
         Repo.setActive(on)
     }

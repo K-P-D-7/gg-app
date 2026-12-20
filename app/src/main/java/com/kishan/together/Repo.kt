@@ -32,6 +32,9 @@ data class Person(
     val hideEnd: Long = 0,
     val hist: Boolean = false,
     val devs: List<Dev> = emptyList(),
+    /** Last time they were typing / recording a voice note in the chat. */
+    val typing: Long = 0,
+    val rec: Long = 0,
 )
 
 /**
@@ -181,8 +184,29 @@ object Repo {
     val frozenAt get() = prefs.getLong("frozenAt", 0)
     fun frozenRecently() = frozenAt > 0 && System.currentTimeMillis() - frozenAt < 86_400_000L
 
+    /** "typing…" / "recording audio…" in the partner's chat header; written at most every 4 s. */
+    private val lastTyping = mutableMapOf<String, Long>()
+    fun setTyping(room: String, what: String, on: Boolean) {
+        val key = "$room/$what"
+        val t = System.currentTimeMillis()
+        if (on) {
+            if (t - (lastTyping[key] ?: 0) < 4000) return
+            lastTyping[key] = t
+            me(room).child(what).setValue(ServerValue.TIMESTAMP)
+        } else if (lastTyping.remove(key) != null) {
+            me(room).child(what).removeValue()
+        }
+    }
+
+    /** The "their phone has been pausing the app" note, closed with ✕ until a newer pause happens. */
+    fun pauseNoteClosedAt(uid: String) = prefs.getLong("pauseNote_$uid", 0)
+    fun closePauseNote(uid: String) = prefs.edit().putLong("pauseNote_$uid", now()).apply()
+
+    val setupCardClosedAt get() = prefs.getLong("setupCardClosed", 0)
+    fun closeSetupCard() = prefs.edit().putLong("setupCardClosed", System.currentTimeMillis()).apply()
+
     fun markFrozen() {
-        prefs.edit().putLong("frozenAt", System.currentTimeMillis()).putBoolean("done_bgactivity", false).apply()
+        prefs.edit().putLong("frozenAt", System.currentTimeMillis()).apply()
         for (room in rooms.value) dev(room).child("frz").setValue(ServerValue.TIMESTAMP)
     }
 
@@ -425,6 +449,8 @@ object Repo {
             hideAt = s.child("hideAt").getValue(Long::class.java) ?: 0,
             hideEnd = s.child("hideEnd").getValue(Long::class.java) ?: 0,
             hist = s.child("hist").getValue(Boolean::class.java) ?: false,
+            typing = s.child("typing").getValue(Long::class.java) ?: 0,
+            rec = s.child("rec").getValue(Long::class.java) ?: 0,
         )
         if (devs.isEmpty()) {
             // Not upgraded yet: old single-device fields.

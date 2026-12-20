@@ -65,6 +65,9 @@ class Recorder(private val ctx: Context) {
         return out.readBytes() to dur.coerceAtMost(MAX_VOICE_MS.toLong())
     }
 
+    /** Loudness since the last call (0..32767), used to draw the voice note's waveform. */
+    fun amp() = runCatching { rec?.maxAmplitude ?: 0 }.getOrDefault(0)
+
     fun cancel() {
         rec?.let { runCatching { it.stop() }; it.release() }
         rec = null
@@ -72,30 +75,68 @@ class Recorder(private val ctx: Context) {
     }
 }
 
-/** Plays one voice note at a time. */
+/** Plays one voice note at a time; it can be paused, sped up and moved to any point. */
 object Player {
     private var mp: MediaPlayer? = null
     var playingId: String? = null
         private set
+    private var paused = false
+    var speed = 1f
+        private set
 
-    fun play(id: String, f: File, onDone: () -> Unit): Boolean {
+    fun isPlaying(id: String) = playingId == id && !paused
+
+    /** Starts (or resumes) [id] from [from] ms. */
+    fun play(id: String, f: File, from: Int, onDone: () -> Unit): Boolean {
+        val cur = mp
+        if (playingId == id && cur != null) {
+            paused = false
+            runCatching { if (from > 0) cur.seekTo(from); cur.start() }
+            applySpeed()
+            return true
+        }
         stop()
         return runCatching {
             mp = MediaPlayer().apply {
                 setDataSource(f.absolutePath)
                 setOnCompletionListener { stop(); onDone() }
                 prepare()
+                if (from > 0) seekTo(from)
                 start()
             }
             playingId = id
+            paused = false
+            applySpeed()
         }.isSuccess
     }
 
-    fun position() = runCatching { mp?.currentPosition ?: 0 }.getOrDefault(0)
+    fun pause() {
+        runCatching { mp?.pause() }
+        paused = true
+    }
+
+    fun seek(id: String, ms: Int) {
+        if (playingId == id) runCatching { mp?.seekTo(ms) }
+    }
+
+    /** 1x → 1.5x → 2x → 1x. */
+    fun nextSpeed() {
+        speed = when (speed) { 1f -> 1.5f; 1.5f -> 2f; else -> 1f }
+        applySpeed()
+    }
+
+    // Changing speed on a paused player would start it, so only apply while playing.
+    private fun applySpeed() {
+        val p = mp ?: return
+        if (!paused) runCatching { p.playbackParams = p.playbackParams.setSpeed(speed) }
+    }
+
+    fun position(id: String) = if (playingId == id) runCatching { mp?.currentPosition ?: 0 }.getOrDefault(0) else 0
 
     fun stop() {
         mp?.let { runCatching { it.stop() }; it.release() }
         mp = null
         playingId = null
+        paused = false
     }
 }
