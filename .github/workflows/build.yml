@@ -42,7 +42,7 @@ jobs:
             echo '{"project_info":{"project_number":"1","project_id":"dummy","firebase_url":"https://dummy-default-rtdb.firebaseio.com","storage_bucket":"dummy.appspot.com"},"client":[{"client_info":{"mobilesdk_app_id":"1:1:android:1","android_client_info":{"package_name":"com.kishan.together"}},"api_key":[{"current_key":"x"}]}],"configuration_version":"1"}' > app/google-services.json
           fi
 
-      - run: gradle testDebugUnitTest assembleDebug --no-daemon
+      - run: gradle testDebugUnitTest lintDebug assembleDebug --no-daemon
 
       - uses: actions/upload-artifact@v4
         with:

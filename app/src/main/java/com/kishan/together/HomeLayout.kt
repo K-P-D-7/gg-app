@@ -2,6 +2,8 @@ package com.kishan.together
 
 import android.content.SharedPreferences
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,6 +21,14 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.layout.ContentScale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -32,6 +42,49 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import kotlin.math.roundToInt
+
+internal val homeWidgetOrder = listOf("rooms", "offline", "setup", "partner", "myStatus", "shortcuts")
+internal val partnerWidgetOrder = listOf("message", "tags", "photo", "name", "presence", "lastSeen", "paused")
+
+/** A larger photo still fits within the viewport. The longest edge is the requested size. */
+internal const val MIN_AVATAR_SIZE = 64f
+internal const val MAX_AVATAR_SIZE = 420f
+enum class ProfileShape(val label: String, val widthScale: Float, val heightScale: Float) {
+    CIRCLE("Circle", 1f, 1f),
+    SQUARE("Square", 1f, 1f),
+    ROUNDED("Rounded square", 1f, 1f),
+    PORTRAIT("Portrait", .74f, 1f),
+    LANDSCAPE("Rectangle", 1f, .66f);
+    fun outline(): Shape = when (this) {
+        CIRCLE -> CircleShape
+        SQUARE -> RoundedCornerShape(0.dp)
+        ROUNDED -> RoundedCornerShape(20.dp)
+        PORTRAIT, LANDSCAPE -> RoundedCornerShape(12.dp)
+    }
+}
+
+internal fun restoreOrder(saved: String?, defaults: List<String>): List<String> =
+    (saved.orEmpty().split(",").filter { it in defaults } + defaults).distinct()
+
+/** Drop relative to the original row edges, so large cards do not block rearranging small rows. */
+internal fun widgetDropTarget(
+    order: List<String>, id: String, bounds: Map<String, Rect>, deltaY: Float, edgePx: Float,
+): String {
+    val original = bounds[id] ?: return id
+    val index = order.indexOf(id)
+    if (index < 0) return id
+    return if (deltaY > 0f) {
+        order.drop(index + 1).lastOrNull { target ->
+            val r = bounds[target] ?: return@lastOrNull false
+            original.bottom + deltaY > r.top + minOf(r.height / 2f, edgePx)
+        } ?: id
+    } else if (deltaY < 0f) {
+        order.take(index).firstOrNull { target ->
+            val r = bounds[target] ?: return@firstOrNull false
+            original.top + deltaY < r.bottom - minOf(r.height / 2f, edgePx)
+        } ?: id
+    } else id
+}
 
 internal val actionOrder = listOf("chat", "preview", "talk", "profile", "active", "status", "setup", "history")
 
@@ -53,17 +106,30 @@ internal fun dropTarget(index: Int, columns: Int, count: Int, deltaX: Float, del
 
 /** Stable local preferences for the home layout. Never shared with a partner. */
 class HomeLayout(private val prefs: SharedPreferences) {
-    var size by mutableFloatStateOf(prefs.getFloat("size", 132f).coerceIn(64f, 180f))
+    var size by mutableFloatStateOf(prefs.getFloat("size", 132f).coerceIn(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE))
         private set
     var x by mutableFloatStateOf(prefs.getFloat("x", .5f).coerceIn(0f, 1f))
         private set
     var y by mutableFloatStateOf(prefs.getFloat("y", .5f).coerceIn(0f, 1f))
         private set
-    var order by mutableStateOf(
-        (prefs.getString("order", "").orEmpty().split(",").filter { it in actionOrder } + actionOrder).distinct()
-    )
+    var order by mutableStateOf(restoreOrder(prefs.getString("order", null), actionOrder))
         private set
-    fun resize(value: Float) { size = value.coerceIn(64f, 180f); savePosition() }
+    var homeOrder by mutableStateOf(restoreOrder(prefs.getString("home_order", null), homeWidgetOrder))
+        private set
+    var partnerOrder by mutableStateOf(restoreOrder(prefs.getString("partner_order", null), partnerWidgetOrder))
+        private set
+    var shape by mutableStateOf(runCatching { ProfileShape.valueOf(prefs.getString("shape", null) ?: "CIRCLE") }.getOrDefault(ProfileShape.CIRCLE))
+        private set
+    fun resize(value: Float) { size = value.coerceIn(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE); savePosition() }
+    fun setProfileShape(value: ProfileShape) { shape = value; prefs.edit().putString("shape", value.name).apply() }
+    fun moveHomeWidget(id: String, target: String) {
+        homeOrder = moveAction(homeOrder, id, target)
+        prefs.edit().putString("home_order", homeOrder.joinToString(",")).apply()
+    }
+    fun movePartnerWidget(id: String, target: String) {
+        partnerOrder = moveAction(partnerOrder, id, target)
+        prefs.edit().putString("partner_order", partnerOrder.joinToString(",")).apply()
+    }
     fun move(dx: Float, dy: Float) {
         x = (x + dx).coerceIn(0f, 1f); y = (y + dy).coerceIn(0f, 1f)
     }
@@ -75,6 +141,7 @@ class HomeLayout(private val prefs: SharedPreferences) {
     }
     fun reset() {
         size = 132f; x = .5f; y = .5f; order = actionOrder
+        homeOrder = homeWidgetOrder; partnerOrder = partnerWidgetOrder; shape = ProfileShape.CIRCLE
         prefs.edit().clear().apply()
     }
 }
@@ -87,38 +154,148 @@ fun rememberHomeLayout(): HomeLayout {
 
 @Composable
 fun MovableAvatar(photo: String?, ring: Color, layout: HomeLayout, editing: Boolean, onClick: () -> Unit) {
-    BoxWithConstraints(Modifier.fillMaxWidth().height(208.dp)
-        .then(if (editing) Modifier.border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(16.dp)) else Modifier)) {
-        val diameter = minOf(layout.size.dp, maxWidth, maxHeight)
-        val dx = maxWidth - diameter
-        val dy = maxHeight - diameter
-        val density = LocalDensity.current
-        val px = with(density) { dx.toPx().coerceAtLeast(1f) }
-        val py = with(density) { dy.toPx().coerceAtLeast(1f) }
-        Box(Modifier.offset { IntOffset((layout.x * px).roundToInt(), (layout.y * py).roundToInt()) }
-            .size(diameter)
-            .then(if (editing) Modifier.pointerInput(layout, px, py) {
-                detectDragGestures(onDragEnd = layout::savePosition, onDragCancel = layout::savePosition) { change, amount ->
-                    change.consume(); layout.move(amount.x / px, amount.y / py)
-                }
-            } else Modifier)) {
-            Avatar(photo, ring, diameter) { if (!editing) onClick() }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val shape = layout.shape
+        val maxEdge = minOf(MAX_AVATAR_SIZE.dp, maxWidth / shape.widthScale)
+        val edge = minOf(layout.size.dp, maxEdge)
+        val photoWidth = edge * shape.widthScale
+        val photoHeight = edge * shape.heightScale
+        // Extra height leaves room for vertical placement even at the largest size.
+        val areaHeight = maxOf(208.dp, photoHeight + 56.dp)
+        BoxWithConstraints(Modifier.fillMaxWidth().height(areaHeight)
+            .then(if (editing) Modifier.border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(16.dp)) else Modifier)) {
+            val dx = (maxWidth - photoWidth).coerceAtLeast(0.dp)
+            val dy = (maxHeight - photoHeight).coerceAtLeast(0.dp)
+            val density = LocalDensity.current
+            val px = with(density) { dx.toPx().coerceAtLeast(1f) }
+            val py = with(density) { dy.toPx().coerceAtLeast(1f) }
+            Box(Modifier.offset { IntOffset((layout.x * px).roundToInt(), (layout.y * py).roundToInt()) }
+                .size(photoWidth, photoHeight)
+                .then(if (editing) Modifier.pointerInput(layout, px, py) {
+                    detectDragGestures(onDragEnd = layout::savePosition, onDragCancel = layout::savePosition) { change, amount ->
+                        change.consume(); layout.move(if (dx > 0.dp) amount.x / px else 0f, if (dy > 0.dp) amount.y / py else 0f)
+                    }
+                } else Modifier)) {
+                ShapedProfilePhoto(photo, ring, photoWidth, photoHeight, shape.outline(), !editing, onClick)
+            }
+            if (editing) Text("Drag photo", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp,
+                modifier = Modifier.align(Alignment.TopStart).padding(8.dp))
         }
-        if (editing) Text("Drag photo", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp,
-            modifier = Modifier.align(Alignment.TopStart).padding(8.dp))
+    }
+}
+
+@Composable
+private fun ShapedProfilePhoto(
+    photo: String?, ring: Color, width: Dp, height: Dp, shape: Shape, clickable: Boolean, onClick: () -> Unit,
+) {
+    val decoded by produceState<ImageBitmap?>(null, photo) {
+        value = withContext(Dispatchers.IO) { photo?.takeIf { it.isNotBlank() }?.let(::decodePhoto) }
+    }
+    Box(Modifier.size(width, height), contentAlignment = Alignment.BottomEnd) {
+        val img = decoded
+        val body = Modifier.fillMaxSize().clip(shape).border(4.dp, ring, shape)
+            .then(if (clickable) Modifier.clickable(onClick = onClick) else Modifier)
+        if (img != null) Image(img, "Profile picture", contentScale = ContentScale.Crop, modifier = body.padding(7.dp).clip(shape))
+        else Box(body.background(ring))
+        if (img != null) Box(Modifier.padding(5.dp).size((minOf(width, height) / 7).coerceIn(24.dp, 42.dp))
+            .border(3.dp, MaterialTheme.colorScheme.background, CircleShape)
+            .padding(2.dp).clip(CircleShape).background(ring))
     }
 }
 
 @Composable
 fun LayoutControls(layout: HomeLayout) {
     Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = MaterialTheme.shapes.large) {
-        Column(Modifier.fillMaxWidth().padding(14.dp)) {
+        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("Profile picture size", modifier = Modifier.weight(1f), fontWeight = FontWeight.Medium)
-                TextButton(onClick = { layout.reset() }) { Text("Reset") }
+                Text("Profile photo", modifier = Modifier.weight(1f), fontWeight = FontWeight.Medium)
+                TextButton(onClick = { layout.reset() }) { Text("Reset layout") }
             }
-            Slider(value = layout.size, onValueChange = layout::resize, valueRange = 64f..180f)
-            Text("Drag the picture to position it", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Size · ${layout.size.roundToInt()} dp", fontSize = 13.sp)
+            Slider(value = layout.size, onValueChange = layout::resize, valueRange = MIN_AVATAR_SIZE..MAX_AVATAR_SIZE)
+            Text("Photo shape", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                ProfileShape.entries.forEach { shape ->
+                    FilterChip(selected = layout.shape == shape, onClick = { layout.setProfileShape(shape) }, label = { Text(shape.label) })
+                }
+            }
+            Text("Drag the photo to position it. Large sizes fit your screen.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+/** Home widgets have their own drag zones; nested grids and photos use their own gestures. */
+internal data class HomeWidget(
+    val id: String,
+    val title: String,
+    val nestedDrag: Boolean = false,
+    val content: @Composable () -> Unit,
+)
+
+@Composable
+internal fun ReorderableWidgets(
+    widgets: List<HomeWidget>, order: List<String>, editing: Boolean,
+    move: (String, String) -> Unit, gap: Dp = 12.dp,
+) {
+    val sorted = order.mapNotNull { key -> widgets.firstOrNull { it.id == key } }
+    val currentSorted by rememberUpdatedState(sorted.map { it.id })
+    val latestMove by rememberUpdatedState(move)
+    val bounds = remember { mutableMapOf<String, Rect>() }
+    var dragging by remember { mutableStateOf<String?>(null) }
+    var deltaY by remember { mutableFloatStateOf(0f) }
+    val density = LocalDensity.current
+    val edge = with(density) { 52.dp.toPx() }
+    val haptic = LocalHapticFeedback.current
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(gap)) {
+        sorted.forEachIndexed { index, widget ->
+            key(widget.id) {
+                val active = dragging == widget.id
+                val zone = if (!editing) Modifier else Modifier.pointerInput(widget.id, edge) {
+                    detectDragGestures(
+                        onDragStart = {
+                            dragging = widget.id
+                            deltaY = 0f
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        },
+                        onDrag = { change, amount -> change.consume(); deltaY += amount.y },
+                        onDragEnd = {
+                            val target = widgetDropTarget(currentSorted, widget.id, bounds, deltaY, edge)
+                            latestMove(widget.id, target)
+                            dragging = null; deltaY = 0f
+                        },
+                        onDragCancel = { dragging = null; deltaY = 0f },
+                    )
+                }
+                Box(Modifier.fillMaxWidth()
+                    .onGloballyPositioned { coordinates ->
+                        val pos = coordinates.positionInRoot()
+                        bounds[widget.id] = Rect(pos.x, pos.y, pos.x + coordinates.size.width, pos.y + coordinates.size.height)
+                    }.zIndex(if (active) 1f else 0f)) {
+                    Column(
+                        Modifier.fillMaxWidth().graphicsLayer { translationY = if (active) deltaY else 0f }
+                            .then(if (editing) Modifier.border(1.dp, if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp)) else Modifier)
+                            .then(if (!widget.nestedDrag) zone else Modifier)
+                            .then(if (editing) Modifier.padding(5.dp) else Modifier),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        if (editing) Row(
+                            Modifier.fillMaxWidth().then(if (widget.nestedDrag) zone else Modifier)
+                                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(10.dp))
+                                .padding(start = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("⋮⋮", color = MaterialTheme.colorScheme.primary, fontSize = 21.sp,
+                                fontWeight = FontWeight.Bold, modifier = Modifier.padding(end = 6.dp))
+                            Text(widget.title, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                            IconButton(enabled = index > 0, onClick = { latestMove(widget.id, currentSorted[index - 1]) },
+                                modifier = Modifier.size(36.dp)) { Icon(Ic.up, "Move ${widget.title} up") }
+                            IconButton(enabled = index < sorted.lastIndex, onClick = { latestMove(widget.id, currentSorted[index + 1]) },
+                                modifier = Modifier.size(36.dp)) { Icon(Ic.down, "Move ${widget.title} down") }
+                        }
+                        widget.content()
+                    }
+                }
+            }
         }
     }
 }
@@ -155,15 +332,19 @@ fun ShortcutGrid(actions: List<HomeAction>, layout: HomeLayout, editing: Boolean
                             IntOffset((gx * strideX + if (isDragging) delta.x else 0f).roundToInt(),
                                 (gy * strideY + if (isDragging) delta.y else 0f).roundToInt())
                         }.width(cellW).height(cellH).zIndex(if (isDragging) 1f else 0f)
-                            .pointerInput(action.id, cols, strideX, strideY) {
-                                detectDragGesturesAfterLongPress(
-                                    onDragStart = { dragging = action.id; delta = Offset.Zero },
-                                    onDragCancel = { dragging = null; delta = Offset.Zero },
-                                    onDragEnd = {
-                                        val target = dropTarget(latestIndex, cols, latestSorted.size, delta.x / strideX, delta.y / strideY)
-                                        layout.moveShortcut(action.id, latestSorted[target].id)
-                                        dragging = null; delta = Offset.Zero
-                                    }
+                            .pointerInput(action.id, cols, strideX, strideY, editing) {
+                                fun start() { dragging = action.id; delta = Offset.Zero }
+                                fun cancel() { dragging = null; delta = Offset.Zero }
+                                fun drop() {
+                                    val target = dropTarget(latestIndex, cols, latestSorted.size, delta.x / strideX, delta.y / strideY)
+                                    layout.moveShortcut(action.id, latestSorted[target].id)
+                                    cancel()
+                                }
+                                if (editing) detectDragGestures(
+                                    onDragStart = { start() }, onDragCancel = { cancel() }, onDragEnd = { drop() },
+                                ) { change, amount -> change.consume(); delta += amount }
+                                else detectDragGesturesAfterLongPress(
+                                    onDragStart = { start() }, onDragCancel = { cancel() }, onDragEnd = { drop() },
                                 ) { change, amount -> change.consume(); delta += amount }
                             }.clip(RoundedCornerShape(16.dp)).clickable(enabled = !editing, onClick = action.click)
                     ) {

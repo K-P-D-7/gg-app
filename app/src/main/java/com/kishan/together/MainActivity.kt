@@ -227,6 +227,7 @@ fun Home() {
 
     val layout = rememberHomeLayout()
     var editingLayout by remember { mutableStateOf(false) }
+    androidx.activity.compose.BackHandler(enabled = editingLayout) { editingLayout = false }
     val hidden = me.hidden(now)
     val unread = remember(chats, cur) { chats[cur].orEmpty().count { it.from != Repo.uid && it.seen == 0L } }
     val mine = room.cats.mapNotNull { c -> me.st[c.id]?.takeIf { it.isNotBlank() } }
@@ -267,41 +268,61 @@ fun Home() {
             }
             TextButton(onClick = { editingLayout = !editingLayout }) { Text(if (editingLayout) "Done" else "Edit layout") }
         }
-        if (rooms.size > 1) {
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                rooms.forEach { code ->
-                    val p = all[code]?.users?.values?.firstOrNull { it.uid != Repo.uid }
-                    FilterChip(selected = code == cur, onClick = { Repo.select(code) },
-                        label = { Text(p?.let { Repo.display(code, it) } ?: "Waiting · $code") })
+        if (editingLayout) {
+            Text("Drag any card or shortcut directly. Drag the photo within its frame; use its handle to move the whole photo section.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
+            LayoutControls(layout)
+        }
+        val widgets = buildList<HomeWidget> {
+            if (rooms.size > 1) add(HomeWidget("rooms", "Connections", nestedDrag = true) {
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    rooms.forEach { code ->
+                        val p = all[code]?.users?.values?.firstOrNull { it.uid != Repo.uid }
+                        FilterChip(selected = code == cur, enabled = !editingLayout, onClick = { Repo.select(code) },
+                            label = { Text(p?.let { Repo.display(code, it) } ?: "Waiting · $code") })
+                    }
                 }
-            }
-        }
-        if (!connected) Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.medium) {
-            Text("Offline · status may be out of date", color = MaterialTheme.colorScheme.onErrorContainer,
-                fontSize = 13.sp, modifier = Modifier.fillMaxWidth().padding(12.dp))
-        }
-        if (!editingLayout) SetupCard { showChecklist = true }
-        ElevatedCard(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
-            Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                if (partner == null) {
-                    val left = Repo.partnerLeft(room)
-                    Text(if (left) "Partner left the connection" else if (!connected) "Waiting for connection…" else "Waiting for your partner",
-                        fontSize = 21.sp, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.height(8.dp))
-                    Text(if (left) "They are no longer connected to this room." else "Code: $cur",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                } else {
-                    PartnerStatus(partner, nicks, pfps[partner.uid], room.cats, now, placement = layout,
-                        editing = editingLayout) { profileFor = partner }
-                    LaunchedEffect(partner.msgAt, fg) { if (fg) Repo.markMsgSeen(partner) }
+            })
+            if (!connected) add(HomeWidget("offline", "Connection notice") {
+                Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.medium) {
+                    Text("Offline · status may be out of date", color = MaterialTheme.colorScheme.onErrorContainer,
+                        fontSize = 13.sp, modifier = Modifier.fillMaxWidth().padding(12.dp))
                 }
-            }
+            })
+            add(HomeWidget("setup", "Setup notice") {
+                if (editingLayout) Text("Setup reminder (when needed)", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
+                else SetupCard { showChecklist = true }
+            })
+            add(HomeWidget("partner", "Partner card", nestedDrag = partner != null) {
+                ElevatedCard(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
+                    Column(Modifier.fillMaxWidth().padding(if (editingLayout) 8.dp else 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        if (partner == null) {
+                            val left = Repo.partnerLeft(room)
+                            Text(if (left) "Partner left the connection" else if (!connected) "Waiting for connection…" else "Waiting for your partner",
+                                fontSize = 21.sp, fontWeight = FontWeight.SemiBold)
+                            Spacer(Modifier.height(8.dp))
+                            Text(if (left) "They are no longer connected to this room." else "Code: $cur",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        } else {
+                            PartnerStatus(partner, nicks, pfps[partner.uid], room.cats, now, placement = layout,
+                                editing = editingLayout) { profileFor = partner }
+                            LaunchedEffect(partner.msgAt, fg) { if (fg) Repo.markMsgSeen(partner) }
+                        }
+                    }
+                }
+            })
+            if (mine.isNotEmpty()) add(HomeWidget("myStatus", "My status") {
+                Text("Me · " + mine.joinToString(" · "), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp,
+                    modifier = Modifier.fillMaxWidth())
+            })
+            add(HomeWidget("shortcuts", "Shortcuts", nestedDrag = true) {
+                if (!editingLayout) Text("Shortcuts", fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp))
+                ShortcutGrid(actions, layout, editingLayout)
+            })
         }
-        if (editingLayout) LayoutControls(layout)
-        if (mine.isNotEmpty()) Text("Me · " + mine.joinToString(" · "), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
-        Text("Shortcuts", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-        ShortcutGrid(actions, layout, editingLayout)
-        Text(if (editingLayout) "Drag any shortcut or use the move arrows." else "Touch and hold a shortcut to move it.",
+        ReorderableWidgets(widgets, layout.homeOrder, editingLayout, layout::moveHomeWidget, 14.dp)
+        if (!editingLayout) Text("Edit layout to move anything, or touch and hold a shortcut to rearrange it.",
             color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
     }
 
@@ -405,50 +426,57 @@ fun PartnerStatus(p: Person, nicks: Map<String, String>, photo: String?, cats: L
         online -> Color(0xFF2ECC71)
         else -> Color(0xFF666666)
     }
-    if (p.msg.isNotBlank()) {
-        Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.primaryContainer) {
-            Text(
-                p.msg, Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
-                fontSize = 18.sp, color = MaterialTheme.colorScheme.onPrimaryContainer,
-            )
-        }
-        Spacer(Modifier.height(20.dp))
-    }
     val extras = if (p.visible && !p.hidden(now)) cats.mapNotNull { c -> p.st[c.id]?.takeIf { it.isNotBlank() } } else emptyList()
-    if (extras.isNotEmpty()) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
-            extras.forEach { e ->
-                Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceVariant) {
-                    Text(e, Modifier.padding(horizontal = 14.dp, vertical = 6.dp), fontSize = 16.sp)
+    val (main, sub) = status(p, now)
+    var closedAt by remember(p.uid) { mutableLongStateOf(Repo.pauseNoteClosedAt(p.uid)) }
+    val paused = p.pausedRecently(now) && p.devs.maxOfOrNull { it.frz }?.let { it > closedAt } == true
+    val widgets = buildList<HomeWidget> {
+        if (p.msg.isNotBlank()) add(HomeWidget("message", "Partner message") {
+            Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.primaryContainer) {
+                Text(p.msg, Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+                    fontSize = 18.sp, color = MaterialTheme.colorScheme.onPrimaryContainer)
+            }
+        })
+        if (extras.isNotEmpty()) add(HomeWidget("tags", "Status tags") {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
+                extras.forEach { e ->
+                    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceVariant) {
+                        Text(e, Modifier.padding(horizontal = 14.dp, vertical = 6.dp), fontSize = 16.sp)
+                    }
                 }
             }
-        }
-        Spacer(Modifier.height(28.dp))
-    }
-    if (placement != null) MovableAvatar(photo, dot, placement, editing, onProfile)
-    else Avatar(photo, dot, if (photo.isNullOrBlank()) 96.dp else 150.dp, onProfile)
-    Spacer(Modifier.height(4.dp))
-    TextButton(onClick = onProfile) {
-        Text(nicks[p.uid]?.takeIf { it.isNotBlank() } ?: p.name, fontSize = 26.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
-    }
-    val (main, sub) = status(p, now)
-    Text(main, fontSize = 28.sp, fontWeight = FontWeight.Bold, color = dot)
-    if (sub.isNotBlank()) {
-        Spacer(Modifier.height(6.dp))
-        Text(sub, color = Color.Gray, fontSize = 15.sp)
-    }
-    var closedAt by remember(p.uid) { mutableLongStateOf(Repo.pauseNoteClosedAt(p.uid)) }
-    if (p.pausedRecently(now) && p.devs.maxOf { it.frz } > closedAt) {
-        Spacer(Modifier.height(10.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                "Their phone has been pausing the app, so this can lag. Ask them to open Setup checklist.",
-                color = Color.Gray, fontSize = 12.sp, textAlign = TextAlign.Center, modifier = Modifier.weight(1f, fill = false),
-            )
-            IconButton(onClick = { Repo.closePauseNote(p.uid); closedAt = Repo.pauseNoteClosedAt(p.uid) }) {
-                Icon(Ic.close, "Close", tint = Color.Gray, modifier = Modifier.size(18.dp))
+        })
+        add(HomeWidget("photo", "Photo position", nestedDrag = placement != null) {
+            if (placement != null) MovableAvatar(photo, dot, placement, editing, onProfile)
+            else Avatar(photo, dot, if (photo.isNullOrBlank()) 96.dp else 150.dp, onProfile)
+        })
+        add(HomeWidget("name", "Partner name") {
+            if (editing) Text(nicks[p.uid]?.takeIf { it.isNotBlank() } ?: p.name, fontSize = 26.sp, fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface)
+            else TextButton(onClick = onProfile) {
+                Text(nicks[p.uid]?.takeIf { it.isNotBlank() } ?: p.name, fontSize = 26.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
             }
-        }
+        })
+        add(HomeWidget("presence", "Presence status") {
+            Text(main, fontSize = 28.sp, fontWeight = FontWeight.Bold, color = dot)
+        })
+        if (sub.isNotBlank()) add(HomeWidget("lastSeen", "Last active") {
+            Text(sub, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 15.sp)
+        })
+        if (paused) add(HomeWidget("paused", "Battery optimization reminder") {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Their phone has been pausing the app, so this can lag. Ask them to open Setup checklist.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp, textAlign = TextAlign.Center,
+                    modifier = Modifier.weight(1f, fill = false))
+                IconButton(enabled = !editing, onClick = { Repo.closePauseNote(p.uid); closedAt = Repo.pauseNoteClosedAt(p.uid) }) {
+                    Icon(Ic.close, "Close", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                }
+            }
+        })
+    }
+    if (placement != null) ReorderableWidgets(widgets, placement.partnerOrder, editing, placement::movePartnerWidget, gap = 6.dp)
+    else Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        widgets.forEach { widget -> key(widget.id) { widget.content() } }
     }
 }
 

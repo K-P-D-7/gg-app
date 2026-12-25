@@ -9,6 +9,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -62,6 +66,7 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -70,6 +75,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
@@ -290,6 +298,7 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
     LaunchedEffect(draft.text) { Chat.saveDraft(room, draft.text) }
     var emojiPanel by remember { mutableStateOf(false) }
     var searching by remember { mutableStateOf(false) }
+    var partnerInfo by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     var matchIndex by remember { mutableIntStateOf(0) }
     val matches = remember(list, query) { if (query.isBlank()) emptyList() else list.asReversed().filter { it.kind == "text" && it.text.contains(query.trim(), ignoreCase = true) } }
@@ -332,6 +341,7 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
     fun startReply(m: Msg) {
         replyTo = m
         selected = emptySet(); reacting = null
+        searching = false; query = ""
         emojiPanel = false
         runCatching { focus.requestFocus() }
         keyboard?.show()
@@ -443,18 +453,18 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
                     }
                 } else if (selected.isEmpty()) {
                     Row(Modifier.fillMaxWidth().height(60.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Row(
-                            Modifier.clip(RoundedCornerShape(30.dp)).clickable(onClick = onClose).padding(start = 4.dp, end = 2.dp, top = 6.dp, bottom = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
+                        IconButton(onClick = onClose, modifier = Modifier.size(44.dp)) {
                             Icon(Ic.back, "Back", tint = c.barText, modifier = Modifier.size(24.dp))
-                            ChatAvatar(partner?.let { r.pfps[it.uid] }, 40.dp)
                         }
-                        Spacer(Modifier.width(8.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(partnerName, color = c.barText, fontWeight = FontWeight.Medium, fontSize = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            PartnerChatSubtitle(partner, c)
-
+                        Row(Modifier.weight(1f).clip(RoundedCornerShape(12.dp))
+                            .clickable(enabled = partner != null) { partnerInfo = true }.padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            ChatAvatar(partner?.let { r.pfps[it.uid] }, 40.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(partnerName, color = c.barText, fontWeight = FontWeight.Medium, fontSize = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                PartnerChatSubtitle(partner, c)
+                            }
                         }
                         var menu by remember { mutableStateOf(false) }
                         Box {
@@ -520,6 +530,7 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
                                     pfp = r.pfps[m.from],
                                     selected = m.id in selected || flash == m.id,
                                     selecting = selected.isNotEmpty(),
+                                    replyEnabled = !ended && rec == Rec.OFF,
                                     reacting = reacting == m.id,
                                     onTap = {
                                         if (selected.isNotEmpty()) {
@@ -572,7 +583,9 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
                         Column {
                             replyTo?.let { q ->
                                 Box(Modifier.padding(start = 6.dp, end = 6.dp, top = 6.dp)) {
-                                    Quote(q, if (q.from == Repo.uid) "You" else partnerName, q.from == Repo.uid, c, filesTick) {}
+                                    Box(Modifier.fillMaxWidth().padding(end = 34.dp)) {
+                                        Quote(q, if (q.from == Repo.uid) "You" else partnerName, q.from == Repo.uid, c, filesTick) { jumpTo(q.id) }
+                                    }
                                     IconButton(onClick = { replyTo = null }, modifier = Modifier.align(Alignment.TopEnd).size(32.dp)) {
                                         Icon(Ic.close, "Cancel reply", tint = c.icon, modifier = Modifier.size(18.dp))
                                     }
@@ -615,8 +628,17 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
                                             }
                                         },
                                     )
-                                    IconButton(onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, enabled = !loadingPhoto, modifier = Modifier.size(44.dp).padding(bottom = 1.dp)) {
-                                        Icon(Ic.attach, "Attach", tint = c.icon, modifier = Modifier.size(24.dp).scale(scaleX = -1f, scaleY = 1f))
+                                    var attachMenu by remember { mutableStateOf(false) }
+                                    Box {
+                                        IconButton(onClick = { attachMenu = true }, enabled = !loadingPhoto, modifier = Modifier.size(44.dp).padding(bottom = 1.dp)) {
+                                            Icon(Ic.attach, "Attach", tint = c.icon, modifier = Modifier.size(24.dp).scale(scaleX = -1f, scaleY = 1f))
+                                        }
+                                        DropdownMenu(expanded = attachMenu, onDismissRequest = { attachMenu = false }) {
+                                            DropdownMenuItem(text = { Text("Gallery") }, leadingIcon = { Icon(Ic.image, null) },
+                                                onClick = { attachMenu = false; picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) })
+                                            DropdownMenuItem(text = { Text("Camera") }, leadingIcon = { Icon(Ic.camera, null) },
+                                                onClick = { attachMenu = false; openCamera() })
+                                        }
                                     }
                                     if (draft.text.isEmpty()) {
                                         IconButton(onClick = { openCamera() }, enabled = !loadingPhoto, modifier = Modifier.size(44.dp).padding(bottom = 1.dp)) {
@@ -790,6 +812,20 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
             confirmButton = { TextButton(onClick = { reactionsOf = null }) { Text("Close", color = c.green) } },
         )
     }
+
+    if (partnerInfo && partner != null) AlertDialog(
+        onDismissRequest = { partnerInfo = false },
+        title = { Text(partnerName) },
+        text = {
+            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                ChatAvatar(r.pfps[partner.uid], 128.dp)
+                PartnerChatSubtitle(partner, c)
+                if (partner.msg.isNotBlank()) Text(partner.msg, color = c.barSub)
+            }
+        },
+        confirmButton = { TextButton(onClick = { partnerInfo = false }) { Text("Close", color = c.green) } },
+    )
 
     // ---- photo preview before sending
     photo?.let { bytes ->
@@ -974,17 +1010,19 @@ private fun MessageRow(
     room: String, m: Msg, mine: Boolean, first: Boolean, c: ChatColors,
     pending: Boolean, filesTick: Int,
     quoted: Msg?, hasQuote: Boolean, quoteName: (Msg) -> String, pfp: String?,
-    selected: Boolean, selecting: Boolean, reacting: Boolean,
+    selected: Boolean, selecting: Boolean, replyEnabled: Boolean, reacting: Boolean,
     onTap: () -> Unit, onLongPress: () -> Unit, onReply: () -> Unit, onQuote: () -> Unit,
     onReact: (String) -> Unit, onMoreEmoji: () -> Unit, onDismissReact: () -> Unit, onShowReactions: () -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
-    val trigger = with(density) { 64.dp.toPx() }
+    val trigger = with(density) { 48.dp.toPx() }
     var swipe by remember(m.id) { mutableFloatStateOf(0f) }
+    var swiping by remember(m.id) { mutableStateOf(false) }
+    val slide by animateFloatAsState(swipe, animationSpec = if (swiping) snap() else spring(stiffness = Spring.StiffnessMediumHigh),
+        label = "reply slide")
     val latestReply by rememberUpdatedState(onReply)
-    val canSwipe = !selecting && m.kind != "deleted"
+    val canSwipe = replyEnabled && !selecting && m.kind != "deleted"
     val maxW = (LocalConfiguration.current.screenWidthDp * 0.82f).dp
     val f = Chat.file(m)
     val have = remember(m.id, filesTick) { f.exists() }
@@ -994,34 +1032,62 @@ private fun MessageRow(
         Modifier.fillMaxWidth()
             .background(if (selected) c.select else Color.Transparent)
             .padding(top = if (first) 6.dp else 1.dp, bottom = if (m.rx.isNotEmpty()) 0.dp else 1.dp)
-            .pointerInput(m.id, canSwipe) {
+            .pointerInput(m.id, canSwipe, trigger) {
                 if (!canSwipe) return@pointerInput
-                var buzzed = false
-                detectHorizontalDragGestures(
-                    onDragEnd = {
-                        if (swipe >= trigger) latestReply()
-                        buzzed = false
+                // A direction-lock keeps ordinary list scrolling and leftward swipes untouched.
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    var total = Offset.Zero
+                    var active = false
+                    var buzzed = false
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Main)
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                if (active) {
+                                    change.consume()
+                                    if (swipe >= trigger) latestReply()
+                                }
+                                break
+                            }
+                            if (change.isConsumed) break // a media control or scrolling already claimed it
+                            total += change.position - change.previousPosition
+                            if (!active) {
+                                when (replyGestureDirection(total.x, total.y, viewConfiguration.touchSlop)) {
+                                    ReplyGestureDirection.IGNORE -> break
+                                    ReplyGestureDirection.WAIT -> continue
+                                    ReplyGestureDirection.REPLY -> { active = true; swiping = true }
+                                }
+                            }
+                            change.consume()
+                            swipe = (total.x - viewConfiguration.touchSlop).coerceIn(0f, trigger * 1.25f)
+                            if (swipe >= trigger && !buzzed) {
+                                buzzed = true
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            }
+                        }
+                    } finally {
+                        swiping = false
                         swipe = 0f
-                    },
-                    onDragCancel = { buzzed = false; swipe = 0f },
-                ) { change, amount ->
-                    change.consume()
-                    val v = (swipe + amount).coerceIn(0f, trigger * 1.3f)
-                    if (v >= trigger && !buzzed) { buzzed = true; haptic.performHapticFeedback(HapticFeedbackType.LongPress) }
-                    swipe = v
+                    }
                 }
             }
+            .then(if (canSwipe) Modifier.semantics {
+                customActions = listOf(CustomAccessibilityAction("Reply to message") { latestReply(); true })
+            } else Modifier)
             .combinedClickable(onClick = onTap, onLongClick = onLongPress),
     ) {
-        if (swipe > 4f) {
+        if (slide > 4f) {
+            val progress = (slide / trigger).coerceIn(0f, 1f)
             Box(
-                Modifier.align(Alignment.CenterStart).padding(start = 12.dp).size(32.dp).clip(CircleShape)
-                    .background(c.chip.copy(alpha = (swipe / trigger).coerceIn(0f, 1f))),
+                Modifier.align(Alignment.CenterStart).padding(start = 12.dp).size(34.dp).clip(CircleShape)
+                    .background(if (progress >= 1f) c.green else c.chip.copy(alpha = progress)),
                 contentAlignment = Alignment.Center,
-            ) { Icon(Ic.reply, null, tint = c.icon.copy(alpha = (swipe / trigger).coerceIn(0f, 1f)), modifier = Modifier.size(18.dp)) }
+            ) { Icon(Ic.reply, null, tint = if (progress >= 1f) Color.White else c.icon.copy(alpha = progress), modifier = Modifier.size(18.dp)) }
         }
         Column(
-            Modifier.fillMaxWidth().offset { IntOffset(swipe.roundToInt(), 0) }.padding(horizontal = 6.dp),
+            Modifier.fillMaxWidth().offset { IntOffset(slide.roundToInt(), 0) }.padding(horizontal = 6.dp),
             horizontalAlignment = if (mine) Alignment.End else Alignment.Start,
         ) {
             Box {
