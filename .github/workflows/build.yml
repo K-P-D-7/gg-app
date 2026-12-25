@@ -49,8 +49,41 @@ jobs:
           name: codex-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Publish release
+      # The old APK uses another certificate; the new build is published separately.
+      - name: Build permanently signed Codex release
         if: env.REAL_CONFIG == '1' && github.ref == 'refs/heads/main'
+        env:
+          CODEX_KEYSTORE_B64: ${{ secrets.CODEX_KEYSTORE_B64 }}
+          CODEX_KEYSTORE_PASSWORD: ${{ secrets.CODEX_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$CODEX_KEYSTORE_B64" ] || [ -z "$CODEX_KEYSTORE_PASSWORD" ]; then
+            echo "::warning::Permanent signing credentials are not configured."
+            exit 0
+          fi
+          umask 077
+          keyfile=$(mktemp "$RUNNER_TEMP/codex-signing.XXXXXX.p12")
+          trap 'rm -f "$keyfile"' EXIT
+          printf '%s' "$CODEX_KEYSTORE_B64" | base64 --decode > "$keyfile"
+          unset CODEX_KEYSTORE_B64
+          export CODEX_KEYSTORE_PATH="$keyfile"
+          gradle assembleRelease --no-daemon
+          apk=app/build/outputs/apk/release/app-release.apk
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          "$signer" verify --verbose "$apk"
+          python3 scripts/apk_certificate.py "$apk"
+          mkdir -p signed-output
+          cp "$apk" signed-output/codex.apk
+          echo "SIGNED_CODEX=1" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        if: env.SIGNED_CODEX == '1'
+        with:
+          name: codex-signed-apk
+          path: signed-output/codex.apk
+          if-no-files-found: error
+
+      - name: Publish legacy-compatible release
+        if: env.REAL_CONFIG == '1' && env.SIGNED_CODEX != '1' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

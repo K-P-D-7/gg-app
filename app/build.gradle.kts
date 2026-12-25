@@ -16,6 +16,29 @@ android {
         versionName = "1.8"
     }
 
+    // Release signing is supplied only through a private, durable signing key.
+    val codexKeyPath = System.getenv("CODEX_KEYSTORE_PATH")
+    val codexKeyPassword = System.getenv("CODEX_KEYSTORE_PASSWORD")
+    if (!codexKeyPath.isNullOrBlank() && !codexKeyPassword.isNullOrBlank()) {
+        signingConfigs {
+            create("codex") {
+                storeFile = file(codexKeyPath)
+                storeType = "PKCS12"
+                storePassword = codexKeyPassword
+                keyAlias = "codex"
+                keyPassword = codexKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+        buildTypes {
+            getByName("release") {
+                signingConfig = signingConfigs.getByName("codex")
+            }
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
