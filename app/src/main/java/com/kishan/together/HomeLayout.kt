@@ -29,6 +29,22 @@ import kotlin.math.roundToInt
 
 internal val actionOrder = listOf("chat", "preview", "talk", "profile", "active", "status", "setup", "history")
 
+internal fun moveAction(order: List<String>, id: String, target: String): List<String> {
+    if (id == target || id !in order || target !in order) return order
+    return order.toMutableList().apply {
+        val at = indexOf(target)
+        remove(id)
+        add(at, id)
+    }
+}
+
+internal fun dropTarget(index: Int, columns: Int, count: Int, deltaX: Float, deltaY: Float): Int {
+    require(columns > 0 && count > 0)
+    val col = (index % columns + deltaX.roundToInt()).coerceIn(0, columns - 1)
+    val row = (index / columns + deltaY.roundToInt()).coerceIn(0, (count - 1) / columns)
+    return (row * columns + col).coerceIn(0, count - 1)
+}
+
 /** Stable local preferences for the home layout. Never shared with a partner. */
 class HomeLayout(private val prefs: SharedPreferences) {
     var size by mutableFloatStateOf(prefs.getFloat("size", 132f).coerceIn(64f, 180f))
@@ -48,11 +64,7 @@ class HomeLayout(private val prefs: SharedPreferences) {
     fun savePosition() { prefs.edit().putFloat("size", size).putFloat("x", x).putFloat("y", y).apply() }
     fun moveShortcut(id: String, target: String) {
         if (id == target || id !in order || target !in order) return
-        val next = order.toMutableList()
-        val at = next.indexOf(target)
-        next.remove(id)
-        next.add(at, id)
-        order = next.toList()
+        order = moveAction(order, id, target)
         prefs.edit().putString("order", order.joinToString(",")).apply()
     }
     fun reset() {
@@ -142,10 +154,7 @@ fun ShortcutGrid(actions: List<HomeAction>, layout: HomeLayout, editing: Boolean
                                     onDragStart = { dragging = action.id; delta = Offset.Zero },
                                     onDragCancel = { dragging = null; delta = Offset.Zero },
                                     onDragEnd = {
-                                        val index = latestIndex
-                                        val col = (index % cols + (delta.x / strideX).roundToInt()).coerceIn(0, cols - 1)
-                                        val row = (index / cols + (delta.y / strideY).roundToInt()).coerceAtLeast(0)
-                                        val target = (row * cols + col).coerceIn(0, latestSorted.lastIndex)
+                                        val target = dropTarget(latestIndex, cols, latestSorted.size, delta.x / strideX, delta.y / strideY)
                                         layout.moveShortcut(action.id, latestSorted[target].id)
                                         dragging = null; delta = Offset.Zero
                                     }

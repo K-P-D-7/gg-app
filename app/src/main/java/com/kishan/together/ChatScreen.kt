@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -30,12 +31,17 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.InlineTextContent
+import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -65,6 +71,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
@@ -88,6 +97,8 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
@@ -99,11 +110,12 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /** WhatsApp colours, light and dark. */
+@Immutable
 private class ChatColors(val dark: Boolean) {
     val bg = if (dark) Color(0xFF0B141A) else Color(0xFFEFEAE2)
-    val bar = if (dark) Color(0xFF1F2C34) else Color(0xFF008069)
-    val barText = if (dark) Color(0xFFE9EDEF) else Color.White
-    val barSub = if (dark) Color(0xFF8696A0) else Color(0xE6FFFFFF)
+    val bar = if (dark) Color(0xFF111B21) else Color.White
+    val barText = if (dark) Color(0xFFE9EDEF) else Color(0xFF111B21)
+    val barSub = if (dark) Color(0xFF8696A0) else Color(0xFF667781)
     val mine = if (dark) Color(0xFF005C4B) else Color(0xFFD9FDD3)
     val theirs = if (dark) Color(0xFF1F2C34) else Color.White
     val text = if (dark) Color(0xFFE9EDEF) else Color(0xFF111B21)
@@ -115,7 +127,7 @@ private class ChatColors(val dark: Boolean) {
     val panel = if (dark) Color(0xFF111B21) else Color(0xFFF0F2F5)
     val quote = if (dark) Color(0x33000000) else Color(0x0F000000)
     val select = Color(0x3300A884)
-    val green = Color(0xFF00A884)
+    val green = if (dark) Color(0xFF21C063) else Color(0xFF1FA855)
     val blue = Color(0xFF53BDEB)
     val red = Color(0xFFEA0038)
     val youName = if (dark) Color(0xFF06CF9C) else Color(0xFF1FA855)
@@ -185,7 +197,7 @@ private fun jumboEmoji(t: String): Boolean {
 }
 
 private sealed interface ChatRow { val key: String }
-private class DayRow(val label: String) : ChatRow { override val key = "day-$label" }
+private class DayRow(val day: Long, val label: String) : ChatRow { override val key = "day-$day" }
 private class UnreadRow(val count: Int) : ChatRow { override val key = "unread" }
 private class MsgRow(val m: Msg, val first: Boolean) : ChatRow { override val key = m.id }
 
@@ -198,7 +210,8 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val keyboard = LocalSoftwareKeyboardController.current
-    val c = ChatColors(MaterialTheme.colorScheme.background.luminance() < 0.5f)
+    val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val c = remember(dark) { ChatColors(dark) }
     val all by Chat.msgs.collectAsState()
     val hidden by Chat.hidden.collectAsState()
     val pending by Chat.pending.collectAsState()
@@ -210,8 +223,8 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
     val r = data[room] ?: Room()
     val partner = r.users.values.firstOrNull { it.uid != Repo.uid }
     val partnerName = partner?.let { Repo.display(room, it) } ?: "Waiting…"
-    var now by remember { mutableLongStateOf(Repo.now()) }
-    LaunchedEffect(Unit) { while (true) { now = Repo.now(); delay(1000) } }
+    var calendarNow by remember { mutableLongStateOf(Repo.now()) }
+    LaunchedEffect(Unit) { while (true) { calendarNow = Repo.now(); delay(60_000) } }
 
     DisposableEffect(room) {
         Chat.open.value = room
@@ -227,7 +240,7 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
     // "N unread messages" divider: fixed to the first unseen message when the chat was opened.
     val firstUnread = remember(room) { Chat.msgs.value[room].orEmpty().firstOrNull { it.from != Repo.uid && it.seen == 0L }?.id }
 
-    val rows = remember(list, now / 60_000) {
+    val rows = remember(list, dayNum(calendarNow)) {
         buildList<ChatRow> {
             var day = -1L
             var prev: Msg? = null
@@ -236,7 +249,7 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
                 val ts = m.ts.takeIf { it > 0 } ?: System.currentTimeMillis()
                 val d = dayNum(ts)
                 val newDay = d != day
-                if (newDay) { add(DayRow(dayLabel(ts, now))); day = d }
+                if (newDay) { add(DayRow(d, dayLabel(ts, calendarNow))); day = d }
                 if (i == unreadAt) add(UnreadRow(list.drop(i).count { it.from != Repo.uid }))
                 add(MsgRow(m, newDay || i == unreadAt || prev?.from != m.from))
                 prev = m
@@ -248,9 +261,9 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
     val listState = rememberLazyListState()
     var newBelow by remember { mutableIntStateOf(0) }
     var started by remember { mutableStateOf(false) }
-    val atBottom by remember { derivedStateOf { listState.firstVisibleItemIndex <= 1 } }
+    val atBottom by remember { derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset < 24 } }
     LaunchedEffect(atBottom) { if (atBottom) newBelow = 0 }
-    fun scrollDown() = scope.launch { listState.animateScrollToItem(0) }
+    fun scrollDown() = scope.launch { if (rows.isNotEmpty()) listState.scrollToItem(0) }
     LaunchedEffect(list.lastOrNull()?.id) {
         val last = list.lastOrNull() ?: return@LaunchedEffect
         if (!started) {
@@ -259,7 +272,7 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
             if (u > 4) listState.scrollToItem(u)
             return@LaunchedEffect
         }
-        if (last.from == Repo.uid || listState.firstVisibleItemIndex <= 2) listState.animateScrollToItem(0)
+        if (last.from == Repo.uid || atBottom || listState.firstVisibleItemIndex <= 1) listState.scrollToItem(0)
         else newBelow++
     }
 
@@ -272,11 +285,26 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
     var flash by remember { mutableStateOf<String?>(null) }
     var viewing by remember { mutableStateOf<Msg?>(null) }
     var replyTo by remember { mutableStateOf<Msg?>(null) }
-    var draft by remember { mutableStateOf(TextFieldValue("")) }
+    var draft by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(Chat.draft(room))) }
+    LaunchedEffect(draft.text) { Chat.saveDraft(room, draft.text) }
     var emojiPanel by remember { mutableStateOf(false) }
+    var searching by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    var matchIndex by remember { mutableIntStateOf(0) }
+    val matches = remember(list, query) { if (query.isBlank()) emptyList() else list.asReversed().filter { it.kind == "text" && it.text.contains(query.trim(), ignoreCase = true) } }
+    val searchFocus = remember { FocusRequester() }
     val focus = remember { FocusRequester() }
     val imeVisible = WindowInsets.isImeVisible
-    LaunchedEffect(imeVisible) { if (imeVisible) emojiPanel = false }
+    LaunchedEffect(imeVisible) {
+        if (imeVisible) { emojiPanel = false; if (atBottom && rows.isNotEmpty() && !searching) listState.scrollToItem(0) }
+    }
+    LaunchedEffect(draft.text, room) {
+        if (draft.text.isNotBlank()) {
+            Repo.setTyping(room, "typing", true)
+            delay(4500)
+            Repo.setTyping(room, "typing", false)
+        } else Repo.setTyping(room, "typing", false)
+    }
 
     fun jumpTo(id: String) {
         val i = rows.indexOfFirst { it is MsgRow && it.m.id == id }
@@ -287,6 +315,19 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
         }
     }
 
+    LaunchedEffect(searching) { if (searching) { searchFocus.requestFocus(); keyboard?.show() } }
+    LaunchedEffect(query, searching) {
+        if (searching) {
+            matchIndex = 0
+            delay(180)
+            matches.firstOrNull()?.let { jumpTo(it.id) }
+        }
+    }
+    fun navigateMatch(step: Int) {
+        if (matches.isEmpty()) return
+        matchIndex = (matchIndex + step + matches.size) % matches.size
+        jumpTo(matches[matchIndex].id)
+    }
     fun startReply(m: Msg) {
         replyTo = m
         selected = emptySet(); reacting = null
@@ -297,9 +338,15 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
 
     // ---- photos: gallery or camera, then a WhatsApp-style preview with caption and view once
     var photo by remember { mutableStateOf<ByteArray?>(null) }
-    fun usePhoto(uri: android.net.Uri) {
-        photo = compressPhoto(ctx, uri) ?: run {
-            Toast.makeText(ctx, "Couldn't read that photo", Toast.LENGTH_SHORT).show(); null
+    var loadingPhoto by remember { mutableStateOf(false) }
+    fun usePhoto(uri: android.net.Uri, cleanup: File? = null) {
+        if (loadingPhoto) return
+        loadingPhoto = true
+        scope.launch {
+            try {
+                photo = withContext(Dispatchers.IO) { compressPhoto(ctx, uri) }
+                if (photo == null) Toast.makeText(ctx, "Couldn't read that photo", Toast.LENGTH_SHORT).show()
+            } finally { cleanup?.delete(); loadingPhoto = false }
         }
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> if (uri != null) usePhoto(uri) }
@@ -308,7 +355,7 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
         camFile.parentFile?.mkdirs()
         FileProvider.getUriForFile(ctx, ctx.packageName + ".files", camFile)
     }
-    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok -> if (ok) usePhoto(camUri) }
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok -> if (ok) usePhoto(camUri, camFile) else camFile.delete() }
     fun openCamera() = runCatching { camera.launch(camUri) }.onFailure {
         Toast.makeText(ctx, "No camera app found", Toast.LENGTH_SHORT).show()
     }
@@ -349,6 +396,8 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
             delay(100)
         }
     }
+    val currentStartVoice by rememberUpdatedState(newValue = ::startVoice)
+    val currentFinishVoice by rememberUpdatedState(newValue = ::finishVoice)
     val micPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         Toast.makeText(
             ctx, if (ok) "Hold the mic to record" else "Microphone permission is needed for voice messages", Toast.LENGTH_LONG,
@@ -365,20 +414,33 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
         scrollDown()
     }
 
-    Dialog(
-        onDismissRequest = {
-            when {
-                selected.isNotEmpty() -> { selected = emptySet(); reacting = null }
-                emojiPanel -> { emojiPanel = false }
-                else -> onClose()
-            }
-        },
-        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
-    ) {
-        Column(Modifier.fillMaxSize().background(c.bg)) {
+    BackHandler {
+        when {
+            rec != Rec.OFF -> finishVoice(false)
+            selected.isNotEmpty() -> { selected = emptySet(); reacting = null }
+            searching -> { searching = false; query = ""; keyboard?.hide() }
+            emojiPanel -> { emojiPanel = false }
+            else -> onClose()
+        }
+    }
+    val connected by Repo.connected.collectAsState()
+    val errors by Chat.failures.collectAsState()
+    Box(Modifier.fillMaxSize().background(c.bg).imePadding()) {
+        Column(Modifier.fillMaxSize()) {
             // ---- top bar (or the selection bar while messages are selected)
             Box(Modifier.fillMaxWidth().background(c.bar).statusBarsPadding()) {
-                if (selected.isEmpty()) {
+                if (searching) {
+                    Row(Modifier.fillMaxWidth().height(60.dp), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { searching = false; query = ""; keyboard?.hide() }) { Icon(Ic.back, "Close search", tint = c.barText) }
+                        BasicTextField(value = query, onValueChange = { query = it },
+                            singleLine = true, modifier = Modifier.weight(1f).focusRequester(searchFocus),
+                            textStyle = TextStyle(color = c.barText, fontSize = 17.sp), cursorBrush = SolidColor(c.green),
+                            decorationBox = { inner -> Box { if (query.isEmpty()) Text("Search messages", color = c.barSub); inner() } })
+                        if (query.isNotBlank()) Text(if (matches.isEmpty()) "0" else "${matchIndex+1}/${matches.size}", color = c.barSub, fontSize = 12.sp)
+                        IconButton(enabled = matches.isNotEmpty(), onClick = { navigateMatch(1) }) { Icon(Ic.up, "Older result", tint = c.barText) }
+                        IconButton(enabled = matches.isNotEmpty(), onClick = { navigateMatch(-1) }) { Icon(Ic.down, "Newer result", tint = c.barText) }
+                    }
+                } else if (selected.isEmpty()) {
                     Row(Modifier.fillMaxWidth().height(60.dp), verticalAlignment = Alignment.CenterVertically) {
                         Row(
                             Modifier.clip(RoundedCornerShape(30.dp)).clickable(onClick = onClose).padding(start = 4.dp, end = 2.dp, top = 6.dp, bottom = 6.dp),
@@ -390,21 +452,14 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
                         Spacer(Modifier.width(8.dp))
                         Column(Modifier.weight(1f)) {
                             Text(partnerName, color = c.barText, fontWeight = FontWeight.Medium, fontSize = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            val sub = when {
-                                partner == null -> ""
-                                now - partner.rec < 6000 -> "recording audio…"
-                                now - partner.typing < 6000 -> "typing…"
-                                partner.hidden(now) -> ""
-                                partner.state(now).first -> "online"
-                                partner.state(now).third > 0 -> lastSeen(partner.state(now).third, now)
-                                else -> ""
-                            }
-                            if (sub.isNotBlank()) Text(sub, color = c.barSub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            PartnerChatSubtitle(partner, c)
+
                         }
                         var menu by remember { mutableStateOf(false) }
                         Box {
                             IconButton(onClick = { menu = true }) { Icon(Ic.more, "More", tint = c.barText) }
                             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                DropdownMenuItem(text = { Text("Search") }, onClick = { menu = false; searching = true })
                                 DropdownMenuItem(text = { Text("Clear chat") }, onClick = { menu = false; askClear = true })
                             }
                         }
@@ -430,9 +485,17 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
             }
 
             // ---- messages
-            Box(Modifier.weight(1f).fillMaxWidth()) {
+            if (!connected) Text("Connecting…", color = c.meta, fontSize = 12.sp,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().background(c.input).padding(5.dp))
+            if ((errors[room] ?: 0) > 0) Row(Modifier.fillMaxWidth().background(c.input).padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("Message not sent", color = c.red, modifier = Modifier.weight(1f), fontSize = 13.sp)
+                TextButton(onClick = { Chat.retryFailed(room) }) { Text("Retry", color = c.green) }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth().chatWallpaper(c)) {
                 LazyColumn(Modifier.fillMaxSize(), state = listState, reverseLayout = true, contentPadding = PaddingValues(vertical = 6.dp)) {
-                    items(rows, key = { it.key }) { row ->
+                    items(rows, key = { it.key }, contentType = { when (it) { is DayRow -> "day"; is UnreadRow -> "unread"; is MsgRow -> it.m.kind } }) { row ->
                         when (row) {
                             is DayRow -> Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
                                 Surface(color = c.chip, shape = RoundedCornerShape(8.dp), shadowElevation = 0.5.dp) {
@@ -480,6 +543,9 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
                         }
                     }
                 }
+                if (rows.isEmpty()) Surface(Modifier.align(Alignment.TopCenter).padding(18.dp), shape = RoundedCornerShape(10.dp), color = c.chip) {
+                    Text("No messages yet. Say hello!", color = c.chipText, fontSize = 13.sp, modifier = Modifier.padding(12.dp))
+                }
                 // Scroll-to-bottom button, with a count of messages that came in while scrolled up.
                 if (!atBottom) {
                     Box(Modifier.align(Alignment.BottomEnd).padding(12.dp)) {
@@ -496,7 +562,8 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
             }
 
             // ---- input bar
-            Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
+            Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
+                if (loadingPhoto) LinearProgressIndicator(Modifier.fillMaxWidth(), color = c.green)
                 Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 6.dp), verticalAlignment = Alignment.Bottom) {
                     Surface(color = c.input, shape = RoundedCornerShape(26.dp), modifier = Modifier.weight(1f), shadowElevation = 0.5.dp) {
                         Column {
@@ -533,8 +600,8 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
                                     BasicTextField(
                                         value = draft,
                                         onValueChange = { draft = it; Repo.setTyping(room, "typing", it.text.isNotBlank()) },
-                                        modifier = Modifier.weight(1f).padding(vertical = 14.dp).focusRequester(focus),
-                                        textStyle = TextStyle(color = c.text, fontSize = 17.sp),
+                                        modifier = Modifier.weight(1f).padding(vertical = 13.dp).focusRequester(focus),
+                                        textStyle = TextStyle(color = c.text, fontSize = 16.sp, lineHeight = 21.sp),
                                         cursorBrush = SolidColor(c.green),
                                         maxLines = 6,
                                         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
@@ -545,11 +612,11 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
                                             }
                                         },
                                     )
-                                    IconButton(onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, modifier = Modifier.padding(bottom = 1.dp)) {
+                                    IconButton(onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, enabled = !loadingPhoto, modifier = Modifier.size(44.dp).padding(bottom = 1.dp)) {
                                         Icon(Ic.attach, "Attach", tint = c.icon, modifier = Modifier.size(24.dp).scale(scaleX = -1f, scaleY = 1f))
                                     }
                                     if (draft.text.isEmpty()) {
-                                        IconButton(onClick = { openCamera() }, modifier = Modifier.padding(bottom = 1.dp)) {
+                                        IconButton(onClick = { openCamera() }, enabled = !loadingPhoto, modifier = Modifier.size(44.dp).padding(bottom = 1.dp)) {
                                             Icon(Ic.camera, "Camera", tint = c.icon, modifier = Modifier.size(24.dp))
                                         }
                                     }
@@ -589,7 +656,7 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
                                         micPerm.launch(Manifest.permission.RECORD_AUDIO)
                                         return@awaitEachGesture
                                     }
-                                    if (!startVoice()) return@awaitEachGesture
+                                    if (!currentStartVoice()) return@awaitEachGesture
                                     val t0 = System.currentTimeMillis()
                                     var dx = 0f
                                     var dy = 0f
@@ -609,19 +676,19 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
                                         }
                                     } catch (e: CancellationException) {
                                         dragX = 0f; dragY = 0f
-                                        finishVoice(false)
+                                        currentFinishVoice(false)
                                         throw e
                                     }
                                     dragX = 0f; dragY = 0f
                                     when {
                                         rec == Rec.OFF -> {}
-                                        outcome == 1 -> finishVoice(false)
+                                        outcome == 1 -> currentFinishVoice(false)
                                         outcome == 2 -> { rec = Rec.LOCKED }
                                         System.currentTimeMillis() - t0 < 600 -> {
-                                            finishVoice(false)
+                                            currentFinishVoice(false)
                                             Toast.makeText(ctx, "Hold to record, release to send", Toast.LENGTH_SHORT).show()
                                         }
-                                        else -> finishVoice(true)
+                                        else -> currentFinishVoice(true)
                                     }
                                 }
                             },
@@ -733,7 +800,8 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
 
     // ---- full-screen photo; view-once photos block screenshots and are deleted on close
     viewing?.let { m ->
-        val img = remember(m.id) { loadImage(Chat.file(m), 2000) }
+        val loaded by rememberDiskImage(Chat.file(m), 2000, filesTick, cache = false)
+        val img = loaded
         val close = {
             if (m.once && m.from != Repo.uid) Chat.consume(room, m)
             viewing = null
@@ -756,7 +824,7 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
                     IconButton(onClick = close) { Icon(Ic.back, "Back", tint = Color.White) }
                     Column {
                         Text(if (m.from == Repo.uid) "You" else partnerName, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Medium)
-                        Text(dayLabel(m.ts, now) + ", " + time(m.ts), color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
+                        Text(dayLabel(m.ts, Repo.now()) + ", " + time(m.ts), color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
                     }
                 }
                 if (m.once) Text(
@@ -773,9 +841,77 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
     }
 }
 
+/** Only this small header updates every second, not the whole message list. */
+@Composable
+private fun PartnerChatSubtitle(partner: Person?, c: ChatColors) {
+    var now by remember { mutableLongStateOf(Repo.now()) }
+    LaunchedEffect(Unit) { while (true) { now = Repo.now(); delay(1000) } }
+    if (partner == null) return
+    val state = partner.state(now)
+    val text = when {
+        partner.rec > 0 && now - partner.rec in 0L..6000L -> "recording audio…"
+        partner.typing > 0 && now - partner.typing in 0L..6000L -> "typing…"
+        !partner.visible || partner.hidden(now) -> ""
+        state.first -> "online"
+        state.third > 0 -> lastSeen(state.third, now)
+        else -> ""
+    }
+    if (text.isNotBlank()) Text(text, color = c.barSub, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+}
+
+/** Original understated tiled line art, cached across scroll frames. */
+private fun Modifier.chatWallpaper(c: ChatColors) = drawWithCache {
+    val step = 76.dp.toPx()
+    val ink = c.icon.copy(alpha = if (c.dark) .075f else .12f)
+    val shapes = buildList {
+        var y = 0f
+        var row = 0
+        while (y < size.height + step) {
+            var x = if (row % 2 == 0) 12.dp.toPx() else 47.dp.toPx()
+            var col = 0
+            while (x < size.width + step) {
+                add(Triple(x, y + 20.dp.toPx(), (row + col) % 3))
+                x += step; col++
+            }
+            y += step; row++
+        }
+    }
+    val stroke = Stroke(width = 1.dp.toPx())
+    onDrawBehind {
+        drawRect(c.bg)
+        val r = 8.dp.toPx()
+        for ((x, y, shape) in shapes) when (shape) {
+            0 -> drawCircle(ink, r, center = Offset(x, y), style = stroke)
+            1 -> drawRoundRect(ink, topLeft = Offset(x-r, y-r), size = Size(r*2, r*1.5f), cornerRadius = CornerRadius(r/3), style = stroke)
+            else -> {
+                drawLine(ink, Offset(x-r, y), Offset(x+r, y), stroke.width)
+                drawLine(ink, Offset(x, y-r), Offset(x, y+r), stroke.width)
+            }
+        }
+    }
+}
+
+private val imageCache = object : android.util.LruCache<String, ImageBitmap>(12 * 1024 * 1024) {
+    override fun sizeOf(key: String, value: ImageBitmap): Int = value.width * value.height * 4
+}
+
+@Composable
+private fun rememberDiskImage(file: File?, maxPx: Int, refresh: Int, cache: Boolean = true): State<ImageBitmap?> =
+    produceState<ImageBitmap?>(null, file, maxPx, refresh, cache) {
+        value = withContext(Dispatchers.IO) {
+            if (file == null || !file.exists()) null else {
+                val key = "${file.absolutePath}:${file.lastModified()}:${file.length()}:$maxPx"
+                (if (cache) imageCache.get(key) else null) ?: loadImage(file, maxPx)?.also { if (cache) imageCache.put(key, it) }
+            }
+        }
+    }
+
 @Composable
 private fun ChatAvatar(photo: String?, size: androidx.compose.ui.unit.Dp) {
-    val img = remember(photo) { photo?.takeIf { it.isNotBlank() }?.let { decodePhoto(it) } }
+    val loaded by produceState<ImageBitmap?>(null, photo) {
+        value = withContext(Dispatchers.IO) { photo?.takeIf { it.isNotBlank() }?.let { decodePhoto(it) } }
+    }
+    val img = loaded
     if (img != null) {
         Image(img, null, contentScale = ContentScale.Crop, modifier = Modifier.size(size).clip(CircleShape))
     } else {
@@ -841,49 +977,50 @@ private fun MessageRow(
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val trigger = with(density) { 64.dp.toPx() }
-    val swipe = remember(m.id) { Animatable(0f) }
+    var swipe by remember(m.id) { mutableFloatStateOf(0f) }
+    val latestReply by rememberUpdatedState(onReply)
     val canSwipe = !selecting && m.kind != "deleted"
     val maxW = (LocalConfiguration.current.screenWidthDp * 0.82f).dp
     val f = Chat.file(m)
     val have = remember(m.id, filesTick) { f.exists() }
-    val jumbo = m.kind == "text" && !hasQuote && jumboEmoji(m.text)
+    val jumbo = remember(m.kind, m.text, hasQuote) { m.kind == "text" && !hasQuote && jumboEmoji(m.text) }
 
     Box(
         Modifier.fillMaxWidth()
             .background(if (selected) c.select else Color.Transparent)
-            .padding(top = if (first) 6.dp else 1.dp, bottom = if (m.rx.isNotEmpty()) 14.dp else 1.dp)
+            .padding(top = if (first) 6.dp else 1.dp, bottom = if (m.rx.isNotEmpty()) 0.dp else 1.dp)
             .pointerInput(m.id, canSwipe) {
                 if (!canSwipe) return@pointerInput
                 var buzzed = false
                 detectHorizontalDragGestures(
                     onDragEnd = {
-                        if (swipe.value >= trigger) onReply()
+                        if (swipe >= trigger) latestReply()
                         buzzed = false
-                        scope.launch { swipe.animateTo(0f) }
+                        swipe = 0f
                     },
-                    onDragCancel = { buzzed = false; scope.launch { swipe.animateTo(0f) } },
+                    onDragCancel = { buzzed = false; swipe = 0f },
                 ) { change, amount ->
                     change.consume()
-                    val v = (swipe.value + amount).coerceIn(0f, trigger * 1.3f)
+                    val v = (swipe + amount).coerceIn(0f, trigger * 1.3f)
                     if (v >= trigger && !buzzed) { buzzed = true; haptic.performHapticFeedback(HapticFeedbackType.LongPress) }
-                    scope.launch { swipe.snapTo(v) }
+                    swipe = v
                 }
             }
             .combinedClickable(onClick = onTap, onLongClick = onLongPress),
     ) {
-        if (swipe.value > 4f) {
+        if (swipe > 4f) {
             Box(
                 Modifier.align(Alignment.CenterStart).padding(start = 12.dp).size(32.dp).clip(CircleShape)
-                    .background(c.chip.copy(alpha = (swipe.value / trigger).coerceIn(0f, 1f))),
+                    .background(c.chip.copy(alpha = (swipe / trigger).coerceIn(0f, 1f))),
                 contentAlignment = Alignment.Center,
-            ) { Icon(Ic.reply, null, tint = c.icon.copy(alpha = (swipe.value / trigger).coerceIn(0f, 1f)), modifier = Modifier.size(18.dp)) }
+            ) { Icon(Ic.reply, null, tint = c.icon.copy(alpha = (swipe / trigger).coerceIn(0f, 1f)), modifier = Modifier.size(18.dp)) }
         }
         Column(
-            Modifier.fillMaxWidth().offset { IntOffset(swipe.value.roundToInt(), 0) }.padding(horizontal = 6.dp),
+            Modifier.fillMaxWidth().offset { IntOffset(swipe.roundToInt(), 0) }.padding(horizontal = 6.dp),
             horizontalAlignment = if (mine) Alignment.End else Alignment.Start,
         ) {
             Box {
-                val shape = BubbleShape(mine, first, with(density) { TAIL.toPx() }, with(density) { 8.dp.toPx() })
+                val shape = remember(mine, first, density) { BubbleShape(mine, first, with(density) { TAIL.toPx() }, with(density) { 8.dp.toPx() }) }
                 Box(
                     Modifier.widthIn(max = maxW)
                         .then(if (jumbo) Modifier else Modifier.background(if (mine) c.mine else c.theirs, shape))
@@ -938,7 +1075,8 @@ private fun MessageRow(
 /** 👍 ❤️ 😂 😮 😢 🙏 ➕ above a long-pressed message. */
 @Composable
 private fun ReactionBar(mine: Boolean, c: ChatColors, current: String?, onReact: (String) -> Unit, onMore: () -> Unit, onDismiss: () -> Unit) {
-    val y = with(LocalDensity.current) { (-58).dp.roundToPx() }
+    val y = with(LocalDensity.current) { (-52).dp.roundToPx() }
+    val reactionSize = ((LocalConfiguration.current.screenWidthDp - 30) / 7).coerceIn(33, 42).dp
     Popup(
         alignment = if (mine) Alignment.TopEnd else Alignment.TopStart,
         offset = IntOffset(0, y),
@@ -949,7 +1087,7 @@ private fun ReactionBar(mine: Boolean, c: ChatColors, current: String?, onReact:
             Row(Modifier.padding(horizontal = 6.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 QUICK_REACTIONS.forEach { e ->
                     Box(
-                        Modifier.size(42.dp).clip(CircleShape)
+                        Modifier.size(reactionSize).clip(CircleShape)
                             .background(if (e == current) c.icon.copy(alpha = 0.25f) else Color.Transparent)
                             .clickable { onReact(e) },
                         contentAlignment = Alignment.Center,
@@ -987,27 +1125,26 @@ private fun TextBody(
     text: String, m: Msg, mine: Boolean, pending: Boolean, c: ChatColors,
     italic: Boolean = false, icon: ImageVector? = null,
 ) {
-    Box(Modifier.padding(start = 6.dp, end = 6.dp, top = 2.dp, bottom = 2.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (icon != null) {
-                Icon(icon, null, tint = c.meta, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-            }
-            Text(
-                buildAnnotatedString {
-                    append(text)
-                    // Invisible copy of the time so the last line leaves room for it.
-                    withStyle(SpanStyle(color = Color.Transparent, fontSize = 11.sp)) {
-                        append("\u00A0\u00A0\u00A0" + time(m.ts) + if (mine && m.kind != "deleted") "\u00A0\u00A0\u00A0\u00A0\u00A0\u00A0" else "")
-                    }
-                },
-                color = if (italic) c.meta else c.text,
-                fontSize = 16.sp,
-                lineHeight = 21.sp,
-                fontStyle = if (italic) FontStyle.Italic else FontStyle.Normal,
-            )
+    val stamp = time(m.ts)
+    val textMeasurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val widthPx = textMeasurer.measure(stamp, style = TextStyle(fontSize = 11.sp)).size.width
+    val widthSp = with(density) { widthPx.toFloat().toSp() } + if (mine && m.kind != "deleted") 26.sp else 8.sp
+    val label = remember(text, stamp) { buildAnnotatedString {
+        append(text)
+        appendInlineContent("metadata", " ")
+    } }
+    val inline = mapOf("metadata" to InlineTextContent(
+        Placeholder(widthSp, 15.sp, PlaceholderVerticalAlign.TextBottom)
+    ) { Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomEnd) { Meta(m, mine, pending, c) } })
+    Row(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalAlignment = Alignment.Top) {
+        if (icon != null) {
+            Icon(icon, null, tint = c.meta, modifier = Modifier.size(16.dp).padding(top = 2.dp))
+            Spacer(Modifier.width(4.dp))
         }
-        Box(Modifier.align(Alignment.BottomEnd).offset(y = 2.dp)) { Meta(m, mine, pending, c) }
+        Text(label, inlineContent = inline, color = if (italic) c.meta else c.text,
+            fontSize = 16.sp, lineHeight = 21.sp,
+            fontStyle = if (italic) FontStyle.Italic else FontStyle.Normal)
     }
 }
 
@@ -1015,9 +1152,8 @@ private fun TextBody(
 @Composable
 private fun Quote(q: Msg?, name: String, fromMe: Boolean, c: ChatColors, filesTick: Int, onClick: () -> Unit) {
     val col = if (fromMe) c.youName else c.themName
-    val thumb = remember(q?.id, filesTick) {
-        if (q != null && q.kind == "photo" && !q.once) Chat.file(q).takeIf { it.exists() }?.let { loadImage(it, 150) } else null
-    }
+    val loaded by rememberDiskImage(q?.takeIf { it.kind == "photo" && !it.once }?.let { Chat.file(it) }, 150, filesTick)
+    val thumb = loaded
     Row(
         Modifier.fillMaxWidth().height(IntrinsicSize.Min).clip(RoundedCornerShape(7.dp)).background(c.quote).clickable(onClick = onClick),
     ) {
@@ -1036,7 +1172,8 @@ private fun Quote(q: Msg?, name: String, fromMe: Boolean, c: ChatColors, filesTi
 
 @Composable
 private fun PhotoBody(m: Msg, mine: Boolean, have: Boolean, f: File, pending: Boolean, c: ChatColors, filesTick: Int) {
-    val img = remember(m.id, filesTick) { if (have) loadImage(f, 800) else null }
+    val loaded by rememberDiskImage(f.takeIf { have }, 800, filesTick)
+    val img = loaded
     Column(Modifier.width(260.dp)) {
         Box {
             if (img != null) {
@@ -1108,7 +1245,7 @@ private fun VoiceBody(room: String, m: Msg, mine: Boolean, have: Boolean, f: Fil
     var pos by remember(m.id) { mutableIntStateOf(Player.position(m.id)) }
     var speed by remember { mutableFloatStateOf(Player.speed) }
     var startedOnce by remember(m.id) { mutableStateOf(false) }
-    val dur = m.dur.toInt().coerceAtLeast(1)
+    val dur = m.dur.coerceIn(1, Int.MAX_VALUE.toLong()).toInt()
     LaunchedEffect(playing) {
         while (playing) {
             pos = Player.position(m.id)
@@ -1214,7 +1351,8 @@ private fun Waveform(wave: String, id: String, progress: Float, active: Color, i
                 strokeWidth = gap * 0.55f, cap = StrokeCap.Round,
             )
         }
-        drawCircle(active, radius = 6.dp.toPx(), center = Offset((p * size.width).coerceIn(6.dp.toPx(), size.width - 6.dp.toPx()), size.height / 2))
+        val radius = minOf(6.dp.toPx(), size.width / 2f)
+        drawCircle(active, radius = radius, center = Offset((p * size.width).coerceIn(radius, size.width - radius), size.height / 2))
     }
 }
 
@@ -1268,7 +1406,10 @@ private fun EmojiPanel(c: ChatColors, onPick: (String) -> Unit, onBackspace: () 
 @Composable
 private fun PhotoSend(bytes: ByteArray, to: String, c: ChatColors, onCancel: () -> Unit, onSend: (String, Boolean) -> Unit) {
     val ctx = LocalContext.current
-    val img = remember(bytes) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }
+    val loaded by produceState<ImageBitmap?>(null, bytes) {
+        value = withContext(Dispatchers.IO) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }
+    }
+    val img = loaded
     var caption by remember(bytes) { mutableStateOf("") }
     var once by remember(bytes) { mutableStateOf(false) }
     Dialog(onDismissRequest = onCancel, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {

@@ -33,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -74,6 +75,15 @@ class MainActivity : ComponentActivity() {
         setContent {
             val theme by Repo.theme.collectAsState()
             MaterialTheme(colorScheme = THEMES[theme] ?: darkColorScheme()) {
+                val light = MaterialTheme.colorScheme.background.luminance() > .5f
+                SideEffect {
+                    window.statusBarColor = android.graphics.Color.TRANSPARENT
+                    window.navigationBarColor = android.graphics.Color.TRANSPARENT
+                    WindowCompat.getInsetsController(window, window.decorView).apply {
+                        isAppearanceLightStatusBars = light
+                        isAppearanceLightNavigationBars = light
+                    }
+                }
                 Surface(Modifier.fillMaxSize()) { App(onSetup = ::askPermissions) }
             }
         }

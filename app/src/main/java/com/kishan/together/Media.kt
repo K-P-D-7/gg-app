@@ -23,9 +23,15 @@ fun compressPhoto(ctx: Context, uri: Uri): ByteArray? = runCatching {
             if (long > max) d.setTargetSize(info.size.width * max / long, info.size.height * max / long)
         }
     } else {
-        ctx.contentResolver.openInputStream(uri)!!.use { BitmapFactory.decodeStream(it)!! }.let { b ->
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        ctx.contentResolver.openInputStream(uri)!!.use { BitmapFactory.decodeStream(it, null, bounds) }
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > max * 2) sample *= 2
+        ctx.contentResolver.openInputStream(uri)!!.use {
+            BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })!!
+        }.let { b ->
             val long = maxOf(b.width, b.height)
-            if (long > max) Bitmap.createScaledBitmap(b, b.width * max / long, b.height * max / long, true) else b
+            if (long > max) Bitmap.createScaledBitmap(b, (b.width * max / long).coerceAtLeast(1), (b.height * max / long).coerceAtLeast(1), true) else b
         }
     }
     ByteArrayOutputStream().also { bmp.compress(Bitmap.CompressFormat.JPEG, 80, it) }.toByteArray()
@@ -61,8 +67,8 @@ class Recorder(private val ctx: Context) {
         val dur = System.currentTimeMillis() - startedAt
         val ok = runCatching { r.stop() }.isSuccess
         r.release()
-        if (!ok || dur < 700 || !out.exists()) return null
-        return out.readBytes() to dur.coerceAtMost(MAX_VOICE_MS.toLong())
+        if (!ok || dur < 700 || !out.exists()) { out.delete(); return null }
+        return runCatching { out.readBytes() to dur.coerceAtMost(MAX_VOICE_MS.toLong()) }.getOrNull().also { out.delete() }
     }
 
     /** Loudness since the last call (0..32767), used to draw the voice note's waveform. */

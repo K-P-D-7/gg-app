@@ -7,6 +7,13 @@ import com.google.firebase.database.DatabaseReference
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ServerValue
 import com.google.firebase.database.ValueEventListener
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import java.io.File
@@ -45,6 +52,15 @@ object Chat {
     private val db get() = FirebaseDatabase.getInstance()
     private lateinit var dir: File
     private lateinit var prefs: SharedPreferences
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private data class Write(val room: String, val id: String, val values: Map<String, Any>)
+    private val failedWrites = mutableMapOf<String, Write>()
+    private val drafts = mutableMapOf<String, String>()
+    fun draft(room: String): String = drafts[room].orEmpty()
+    fun saveDraft(room: String, text: String) { if (text.isEmpty()) drafts.remove(room) else drafts[room] = text }
+    val failures = MutableStateFlow<Map<String, Int>>(emptyMap())
+    private fun refreshFailures() { failures.value = failedWrites.values.groupingBy { it.room }.eachCount() }
+
 
     val msgs = MutableStateFlow<Map<String, List<Msg>>>(emptyMap())
     /** Messages written on this phone that haven't reached the server yet (shown with a clock). */
@@ -55,7 +71,9 @@ object Chat {
     val open = MutableStateFlow<String?>(null)
 
     private val known = mutableMapOf<String, MutableSet<String>>()
+    private val snapshotJobs = mutableMapOf<String, Job>()
     private val fetching = mutableSetOf<String>()
+    private val deletedMedia = mutableSetOf<String>()
     /** The partner's reaction on each of my messages, to notify when it changes. */
     private val knownRx = mutableMapOf<String, String>()
 
@@ -74,7 +92,13 @@ object Chat {
 
     fun attach(room: String, r: DatabaseReference, ls: MutableList<Pair<DatabaseReference, ValueEventListener>>) {
         Repo.watch(r.child("chat"), ls) { s ->
-            val list = s.children.mapNotNull { c ->
+            snapshotJobs.remove(room)?.cancel()
+            snapshotJobs[room] = scope.launch {
+            val list = withContext(Dispatchers.Default) {
+                s.children.mapNotNull { c ->
+                ensureActive()
+                // An invalid legacy record must not crash the entire chat.
+                runCatching {
                 val from = c.child("from").getValue(String::class.java) ?: return@mapNotNull null
                 fun l(k: String) = c.child(k).getValue(Long::class.java) ?: 0L
                 Msg(
@@ -88,15 +112,23 @@ object Chat {
                     rx = c.child("rx").children.associate { it.key!! to (it.getValue(String::class.java) ?: "") }.filterValues { it.isNotBlank() },
                     wave = c.child("wave").getValue(String::class.java) ?: "",
                 )
-            }.sortedWith(compareBy({ it.ts }, { it.id }))
+                }.getOrNull()
+                }.sortedWith(compareBy({ it.ts }, { it.id }))
+            }
             msgs.update { it + (room to list) }
 
             val first = room !in known
             val seenIds = known.getOrPut(room) { mutableSetOf() }
             val who = Repo.partner(room)?.let { Repo.display(room, it) }
+            val delivered = mutableMapOf<String, Any>()
             for (m in list) {
                 val isNew = seenIds.add(m.id)
-                if (m.kind == "deleted" && file(m).exists()) { file(m).delete(); files.update { it + 1 } }
+                if (m.kind == "deleted" && deletedMedia.add(m.id)) scope.launch {
+                    val removed = withContext(Dispatchers.IO) {
+                        File(dir, m.id + ".jpg").delete() or File(dir, m.id + ".m4a").delete()
+                    }
+                    if (removed) files.update { it + 1 }
+                }
                 if (m.from == Repo.uid) {
                     // Their reaction on my message.
                     val r = m.rx.entries.firstOrNull { it.key != Repo.uid }?.value ?: ""
@@ -109,14 +141,24 @@ object Chat {
                 if (isNew && !first && !(open.value == room && Repo.foreground.value)) {
                     Repo.onEvent?.invoke("chat", "${who ?: "New message"}: ${preview(m)}")
                 }
-                if ((m.del == 0L || m.relay) && m.kind != "deleted") deliver(room, m)
+                if (m.kind != "deleted") {
+                    if (m.relay) deliver(room, m)
+                    else if (m.del == 0L) delivered["${m.id}/del"] = ServerValue.TIMESTAMP
+                }
             }
+            if (delivered.isNotEmpty()) r.child("chat").updateChildren(delivered)
             if (open.value == room && Repo.foreground.value) markSeen(room)
+            }
         }
     }
 
     fun detach(room: String) {
-        known -= room
+        snapshotJobs.remove(room)?.cancel()
+        known.remove(room)?.forEach { knownRx.remove(it); deletedMedia.remove(it) }
+        failedWrites.entries.removeAll { it.value.room == room }
+        drafts.remove(room)
+        refreshFailures()
+
         msgs.update { it - room }
     }
 
@@ -136,14 +178,29 @@ object Chat {
         }
         if (!fetching.add(m.id)) return
         r.child("media/${m.id}").get().addOnCompleteListener { t ->
-            val b64 = if (t.isSuccessful) t.result.getValue(String::class.java) else null
-            if (b64 != null) runCatching { file(m).writeBytes(Base64.decode(b64, Base64.DEFAULT)) }
-            if (b64 != null || t.isSuccessful) {
-                // Gone from the server for good; only the phones have it now.
-                r.updateChildren(mapOf("media/${m.id}" to null, "chat/${m.id}/relay" to null, "chat/${m.id}/del" to ServerValue.TIMESTAMP))
+            val data = if (t.isSuccessful) t.result.getValue(String::class.java) else null
+            scope.launch {
+                val saved = withContext(Dispatchers.IO) {
+                    val dest = file(m)
+                    if (data == null) dest.exists() && dest.length() > 0 else runCatching {
+                        val tmp = File(dest.parentFile, dest.name + ".partial")
+                        try {
+                            tmp.writeBytes(Base64.decode(data, Base64.DEFAULT))
+                            check(tmp.length() > 0 && tmp.renameTo(dest))
+                        } finally { tmp.delete() }
+                        true
+                    }.getOrDefault(false)
+                }
+                // Never acknowledge or delete the server copy before a complete local write.
+                if (saved && msgs.value[room]?.any { it.id == m.id && it.kind != "deleted" } == true) {
+                    r.updateChildren(mapOf("media/${m.id}" to null, "chat/${m.id}/relay" to null,
+                        "chat/${m.id}/del" to ServerValue.TIMESTAMP))
+                } else if (msgs.value[room]?.any { it.id == m.id && it.kind == "deleted" } == true) {
+                    withContext(Dispatchers.IO) { file(m).delete() }
+                }
+                fetching -= m.id
+                if (saved) files.update { it + 1 }
             }
-            fetching -= m.id
-            files.update { it + 1 }
         }
     }
 
@@ -159,7 +216,23 @@ object Chat {
         pending.update { it + id }
         val m = mutableMapOf<String, Any>("chat/$id" to body + mapOf("from" to Repo.uid, "ts" to ServerValue.TIMESTAMP))
         if (media != null) m["media/$id"] = media
-        root(room).updateChildren(m).addOnCompleteListener { pending.update { p -> p - id } }
+        submit(Write(room, id, m))
+    }
+
+    private fun submit(write: Write) {
+        pending.update { it + write.id }
+        root(write.room).updateChildren(write.values).addOnCompleteListener { task ->
+            pending.update { it - write.id }
+            if (task.isSuccessful) failedWrites.remove(write.id)
+            else failedWrites[write.id] = write
+            refreshFailures()
+        }
+    }
+
+    fun retryFailed(room: String) {
+        val writes = failedWrites.values.filter { it.room == room }
+        writes.forEach { failedWrites.remove(it.id); submit(it) }
+        refreshFailures()
     }
 
     fun sendText(room: String, text: String, re: String? = null) {
@@ -180,8 +253,13 @@ object Chat {
         if (caption.isNotBlank()) body["t"] = caption.trim()
         if (re != null) body["re"] = re
         if (wave.isNotBlank()) body["wave"] = wave
-        if (!once) runCatching { File(dir, id + if (kind == "voice") ".m4a" else ".jpg").writeBytes(bytes) }
-        send(room, id, body, Base64.encodeToString(bytes, Base64.NO_WRAP))
+        scope.launch {
+            val data = withContext(Dispatchers.IO) {
+                if (!once) runCatching { File(dir, id + if (kind == "voice") ".m4a" else ".jpg").writeBytes(bytes) }
+                Base64.encodeToString(bytes, Base64.NO_WRAP)
+            }
+            send(room, id, body, data)
+        }
     }
 
     /** After a view-once photo/voice note has been used: delete it from this phone and tell the sender. */
