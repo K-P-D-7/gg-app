@@ -107,7 +107,7 @@ class MainActivity : ComponentActivity() {
     private fun askAutostart() {
         if (Repo.autostartAsked) return
         Repo.autostartAsked = true
-        if (openAutostart(this)) Toast.makeText(this, "Turn ON Codex here, then come back", Toast.LENGTH_LONG).show()
+        if (openAutostart(this)) Toast.makeText(this, "Turn ON Presence here, then come back", Toast.LENGTH_LONG).show()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -152,7 +152,7 @@ fun Setup(onDone: () -> Unit) {
         Modifier.fillMaxSize().systemBarsPadding().padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
     ) {
-        Text("Codex", fontSize = 32.sp, fontWeight = FontWeight.Bold)
+        Text("Presence", fontSize = 32.sp, fontWeight = FontWeight.Bold)
         if (!linking) {
             Text("Make a code on one phone and type the same code on the other.")
             OutlinedTextField(name, { name = it }, label = { Text("Your name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -163,7 +163,7 @@ fun Setup(onDone: () -> Unit) {
                 enabled = name.isNotBlank() && room.trim().length >= 6,
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("Start") }
-            TextButton(onClick = { linking = true }) { Text("Already use Codex on another device? Link it") }
+            TextButton(onClick = { linking = true }) { Text("Already use Presence on another device? Link it") }
         } else {
             Text("On your other device open Set my status → Use on another device, and type the link code shown there.")
             OutlinedTextField(link, { link = it; error = "" }, label = { Text("Link code") }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -173,7 +173,7 @@ fun Setup(onDone: () -> Unit) {
                     busy = true
                     Repo.link(link) { ok ->
                         busy = false
-                        if (ok) onDone() else error = "No Codex account found with that code (or no internet)"
+                        if (ok) onDone() else error = "No Presence account found with that code (or no internet)"
                     }
                 },
                 enabled = !busy && link.isNotBlank(),
@@ -262,7 +262,7 @@ fun Home() {
         verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("Codex", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                Text("Presence", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                 Text(Repo.display(cur, me).ifBlank { Repo.name }, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
             }
             TextButton(onClick = { editingLayout = !editingLayout }) { Text(if (editingLayout) "Done" else "Edit layout") }
@@ -578,10 +578,10 @@ fun MySheet(
     if (showLink) {
         AlertDialog(
             onDismissRequest = { showLink = false },
-            title = { Text("Use Codex on another device") },
+            title = { Text("Use Presence on another device") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("On the other device tap \"Already use Codex on another device? Link it\" and type:")
+                    Text("On the other device tap \"Already use Presence on another device? Link it\" and type:")
                     SelectionContainer { Text(Repo.uid, fontSize = 26.sp, fontWeight = FontWeight.Bold) }
                     Text("Anyone with this code can act as you, so only type it on your own devices.", color = Color.Gray, fontSize = 13.sp)
                 }

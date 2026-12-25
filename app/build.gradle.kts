@@ -12,8 +12,8 @@ android {
         applicationId = "com.kishan.together"
         minSdk = 26
         targetSdk = 34
-        versionCode = 9
-        versionName = "1.8"
+        versionCode = 10
+        versionName = "1.8.1"
     }
 
     // Release signing is supplied only through a private, durable signing key.
