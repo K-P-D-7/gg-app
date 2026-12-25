@@ -12,7 +12,7 @@
     <application
         android:name=".TogetherApp"
         android:allowBackup="false"
-        android:icon="@android:drawable/presence_online"
+        android:icon="@drawable/ic_codex"
         android:label="@string/app_name"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 

@@ -11,6 +11,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.core.view.WindowCompat
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
@@ -41,6 +42,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 // Phone makers that block background apps unless "Autostart" is on.
 private val AUTOSTART = listOf(
@@ -64,6 +68,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Repo.configured) askPermissions()
         if (intent?.getBooleanExtra("chat", false) == true) Repo.openChat.value = true
         setContent {
@@ -92,7 +97,7 @@ class MainActivity : ComponentActivity() {
     private fun askAutostart() {
         if (Repo.autostartAsked) return
         Repo.autostartAsked = true
-        if (openAutostart(this)) Toast.makeText(this, "Turn ON claude here, then come back", Toast.LENGTH_LONG).show()
+        if (openAutostart(this)) Toast.makeText(this, "Turn ON Codex here, then come back", Toast.LENGTH_LONG).show()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -116,8 +121,12 @@ class MainActivity : ComponentActivity() {
 fun App(onSetup: () -> Unit) {
     val ctx = LocalContext.current
     val rooms by Repo.rooms.collectAsState()
+    val current by Repo.current.collectAsState()
+    val openChat by Repo.openChat.collectAsState()
     var named by remember { mutableStateOf(Repo.name.isNotBlank()) }
-    if (named && rooms.isNotEmpty()) Home()
+    if (named && rooms.isNotEmpty() && openChat && current.isNotBlank()) {
+        key(current) { ChatScreen(current) { Repo.openChat.value = false } }
+    } else if (named && rooms.isNotEmpty()) Home()
     else Setup { named = true; PresenceService.start(ctx); Repo.start(); onSetup() }
 }
 
@@ -133,7 +142,7 @@ fun Setup(onDone: () -> Unit) {
         Modifier.fillMaxSize().systemBarsPadding().padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
     ) {
-        Text("claude", fontSize = 32.sp, fontWeight = FontWeight.Bold)
+        Text("Codex", fontSize = 32.sp, fontWeight = FontWeight.Bold)
         if (!linking) {
             Text("Make a code on one phone and type the same code on the other.")
             OutlinedTextField(name, { name = it }, label = { Text("Your name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -144,7 +153,7 @@ fun Setup(onDone: () -> Unit) {
                 enabled = name.isNotBlank() && room.trim().length >= 6,
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("Start") }
-            TextButton(onClick = { linking = true }) { Text("Already use claude on another device? Link it") }
+            TextButton(onClick = { linking = true }) { Text("Already use Codex on another device? Link it") }
         } else {
             Text("On your other device open Set my status → Use on another device, and type the link code shown there.")
             OutlinedTextField(link, { link = it; error = "" }, label = { Text("Link code") }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -154,7 +163,7 @@ fun Setup(onDone: () -> Unit) {
                     busy = true
                     Repo.link(link) { ok ->
                         busy = false
-                        if (ok) onDone() else error = "No claude account found with that code (or no internet)"
+                        if (ok) onDone() else error = "No Codex account found with that code (or no internet)"
                     }
                 },
                 enabled = !busy && link.isNotBlank(),
@@ -187,95 +196,100 @@ fun Home() {
     var showChecklist by remember { mutableStateOf(false) }
     var showPreview by remember { mutableStateOf(false) }
     var hideAsk by remember { mutableStateOf(false) }
-    val openChat by Repo.openChat.collectAsState()
     val chats by Chat.msgs.collectAsState()
     val fg by Repo.foreground.collectAsState()
 
+    val homeScope = rememberCoroutineScope()
     var photoFor by remember { mutableStateOf<String?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         val target = photoFor
         if (uri != null && target != null) {
-            val b64 = encodePhoto(ctx, uri)
-            if (b64 != null) Repo.setPfp(target, b64)
-            else Toast.makeText(ctx, "Couldn't read that photo", Toast.LENGTH_SHORT).show()
+            homeScope.launch {
+                val b64 = withContext(Dispatchers.IO) { encodePhoto(ctx, uri) }
+                if (b64 != null) Repo.setPfp(target, b64)
+                else Toast.makeText(ctx, "Couldn't read that photo", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
     val me = users[Repo.uid] ?: Person(Repo.uid, Repo.name)
     val partner = users.values.firstOrNull { it.uid != Repo.uid }
 
-    Column(Modifier.fillMaxSize().systemBarsPadding().padding(20.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Avatar(pfps[me.uid], MaterialTheme.colorScheme.primary, 40.dp) { profileFor = me }
-            TextButton(onClick = { profileFor = me }, modifier = Modifier.weight(1f)) {
-                Text(
-                    Repo.display(cur, me).ifBlank { Repo.name }, fontWeight = FontWeight.Bold, fontSize = 18.sp,
-                    color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.fillMaxWidth(),
-                )
+    val layout = rememberHomeLayout()
+    var editingLayout by remember { mutableStateOf(false) }
+    val hidden = me.hidden(now)
+    val unread = remember(chats, cur) { chats[cur].orEmpty().count { it.from != Repo.uid && it.seen == 0L } }
+    val mine = room.cats.mapNotNull { c -> me.st[c.id]?.takeIf { it.isNotBlank() } }
+    val connected by Repo.connected.collectAsState()
+
+    fun activeStatus() {
+        when {
+            hidden -> hideAsk = true
+            now < me.canHideAt() -> Toast.makeText(ctx,
+                "You can turn it off again at " + java.text.SimpleDateFormat("EEE h:mm a", java.util.Locale.getDefault()).format(java.util.Date(me.canHideAt())),
+                Toast.LENGTH_LONG).show()
+            else -> hideAsk = true
+        }
+    }
+    fun talk() {
+        if (partner == null) return
+        Repo.talk()
+        Toast.makeText(ctx, "Sent! " + Repo.display(cur, partner) + " will get a notification", Toast.LENGTH_SHORT).show()
+    }
+    val actions = buildList {
+        add(HomeAction("profile", "Profile", "👤") { profileFor = me })
+        add(HomeAction("active", if (hidden) "Status off" else "Active", if (hidden) "⚫" else "🟢") { activeStatus() })
+        add(HomeAction("status", "My status", "✎") { showSheet = true })
+        add(HomeAction("setup", "Setup", "⚙") { showChecklist = true })
+        if (partner != null) {
+            add(HomeAction("chat", if (unread > 0) "Chat · $unread" else "Chat", "💬") { Repo.openChat.value = true })
+            add(HomeAction("preview", "Preview", "👁") { showPreview = true })
+            add(HomeAction("talk", "Talk", "🙋") { talk() })
+            if (partner.hist) add(HomeAction("history", "History", "◷") { historyFor = partner })
+        }
+    }
+    Column(Modifier.fillMaxSize().systemBarsPadding().background(MaterialTheme.colorScheme.background).verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Codex", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                Text("Your connection", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            val hidden = me.hidden(now)
-            TextButton(onClick = {
-                when {
-                    hidden -> hideAsk = true
-                    now < me.canHideAt() -> Toast.makeText(
-                        ctx, "You can turn it off again at ${java.text.SimpleDateFormat("EEE h:mm a", java.util.Locale.getDefault()).format(java.util.Date(me.canHideAt()))}",
-                        Toast.LENGTH_LONG,
-                    ).show()
-                    else -> hideAsk = true
-                }
-            }) { Text(if (hidden) "⚫ Off" else "🟢 Active", fontSize = 13.sp) }
-            if (partner != null) TextButton(onClick = { showPreview = true }) { Text("👁") }
+            TextButton(onClick = { editingLayout = !editingLayout }) { Text(if (editingLayout) "Done" else "Edit layout") }
         }
         if (rooms.size > 1) {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                rooms.forEach { r ->
-                    val p = all[r]?.users?.values?.firstOrNull { it.uid != Repo.uid }
-                    FilterChip(
-                        selected = r == cur,
-                        onClick = { Repo.select(r) },
-                        label = { Text(p?.let { Repo.display(r, it) } ?: "Waiting · $r") },
-                    )
+                rooms.forEach { code ->
+                    val p = all[code]?.users?.values?.firstOrNull { it.uid != Repo.uid }
+                    FilterChip(selected = code == cur, onClick = { Repo.select(code) },
+                        label = { Text(p?.let { Repo.display(code, it) } ?: "Waiting · $code") })
                 }
             }
         }
-        SetupCard { showChecklist = true }
-        val connected by Repo.connected.collectAsState()
-        if (!connected) Text("⚠ No internet on this phone — status may be out of date", color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
-
-        Column(
-            Modifier.weight(1f).fillMaxWidth(),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            if (partner == null) {
-                Text("Waiting for your partner", fontSize = 22.sp)
-                Spacer(Modifier.height(8.dp))
-                Text("Code: $cur", color = Color.Gray)
-            } else {
-                PartnerStatus(partner, nicks, pfps[partner.uid], room.cats, now) { profileFor = partner }
-                LaunchedEffect(partner.msgAt, fg) { if (fg) Repo.markMsgSeen(partner) }
-                if (partner.hist) TextButton(onClick = { historyFor = partner }) { Text("🕒 Activity history") }
+        if (!connected) Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.medium) {
+            Text("Offline · status may be out of date", color = MaterialTheme.colorScheme.onErrorContainer,
+                fontSize = 13.sp, modifier = Modifier.fillMaxWidth().padding(12.dp))
+        }
+        if (!editingLayout) SetupCard { showChecklist = true }
+        ElevatedCard(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
+            Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                if (partner == null) {
+                    Text("Waiting for your partner", fontSize = 21.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(8.dp))
+                    Text("Code: $cur", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    PartnerStatus(partner, nicks, pfps[partner.uid], room.cats, now, placement = layout,
+                        editing = editingLayout) { profileFor = partner }
+                    LaunchedEffect(partner.msgAt, fg) { if (fg) Repo.markMsgSeen(partner) }
+                }
             }
         }
-
-        if (partner != null) {
-            val unread = chats[cur].orEmpty().count { it.from != Repo.uid && it.seen == 0L }
-            Button(onClick = { Repo.openChat.value = true }, modifier = Modifier.fillMaxWidth().height(52.dp)) {
-                Text(if (unread > 0) "💬 Chat  ($unread new)" else "💬 Chat")
-            }
-            Spacer(Modifier.height(8.dp))
-            OutlinedButton(onClick = {
-                Repo.talk()
-                Toast.makeText(ctx, "Sent! ${Repo.display(cur, partner)} will get a notification", Toast.LENGTH_SHORT).show()
-            }, modifier = Modifier.fillMaxWidth()) {
-                Text("🙋 I want to talk")
-            }
-            Spacer(Modifier.height(8.dp))
-        }
-        val mine = room.cats.mapNotNull { c -> me.st[c.id]?.takeIf { it.isNotBlank() } }
-        OutlinedButton(onClick = { showSheet = true }, modifier = Modifier.fillMaxWidth()) {
-            Text(if (mine.isEmpty()) "Set my status (optional)" else "Me: " + mine.joinToString(" · "))
-        }
+        if (editingLayout) LayoutControls(layout)
+        if (mine.isNotEmpty()) Text("Me · " + mine.joinToString(" · "), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+        Text("Shortcuts", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        ShortcutGrid(actions, layout, editingLayout)
+        Text(if (editingLayout) "Drag any shortcut or use the move arrows." else "Touch and hold a shortcut to move it.",
+            color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
     }
 
     if (showSheet) {
@@ -298,7 +312,6 @@ fun Home() {
         )
     }
     if (showChecklist) ChecklistDialog { showChecklist = false }
-    if (openChat && partner != null) ChatScreen(cur) { Repo.openChat.value = false }
     if (hideAsk) {
         val hidden = me.hidden(now)
         AlertDialog(
@@ -368,7 +381,8 @@ fun Avatar(photo: String?, ring: Color, size: Dp, onClick: () -> Unit) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun PartnerStatus(p: Person, nicks: Map<String, String>, photo: String?, cats: List<Cat>, now: Long, onProfile: () -> Unit) {
+fun PartnerStatus(p: Person, nicks: Map<String, String>, photo: String?, cats: List<Cat>, now: Long,
+    placement: HomeLayout? = null, editing: Boolean = false, onProfile: () -> Unit) {
     val online = p.state(now).first
     val dot = when {
         !p.visible || p.hidden(now) -> Color(0xFFFF9800)
@@ -395,13 +409,14 @@ fun PartnerStatus(p: Person, nicks: Map<String, String>, photo: String?, cats: L
         }
         Spacer(Modifier.height(28.dp))
     }
-    Avatar(photo, dot, if (photo.isNullOrBlank()) 96.dp else 150.dp, onProfile)
-    Spacer(Modifier.height(20.dp))
+    if (placement != null) MovableAvatar(photo, dot, placement, editing, onProfile)
+    else Avatar(photo, dot, if (photo.isNullOrBlank()) 96.dp else 150.dp, onProfile)
+    Spacer(Modifier.height(4.dp))
     TextButton(onClick = onProfile) {
         Text(nicks[p.uid]?.takeIf { it.isNotBlank() } ?: p.name, fontSize = 26.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
     }
     val (main, sub) = status(p, now)
-    Text(main, fontSize = 34.sp, fontWeight = FontWeight.Bold, color = dot)
+    Text(main, fontSize = 28.sp, fontWeight = FontWeight.Bold, color = dot)
     if (sub.isNotBlank()) {
         Spacer(Modifier.height(6.dp))
         Text(sub, color = Color.Gray, fontSize = 15.sp)
@@ -547,10 +562,10 @@ fun MySheet(
     if (showLink) {
         AlertDialog(
             onDismissRequest = { showLink = false },
-            title = { Text("Use claude on another device") },
+            title = { Text("Use Codex on another device") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("On the other device tap \"Already use claude on another device? Link it\" and type:")
+                    Text("On the other device tap \"Already use Codex on another device? Link it\" and type:")
                     SelectionContainer { Text(Repo.uid, fontSize = 26.sp, fontWeight = FontWeight.Bold) }
                     Text("Anyone with this code can act as you, so only type it on your own devices.", color = Color.Gray, fontSize = 13.sp)
                 }
