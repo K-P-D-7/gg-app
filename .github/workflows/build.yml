@@ -56,15 +56,17 @@ jobs:
         run: |
           cp app/build/outputs/apk/debug/app-debug.apk codex.apk
           # Refuse to replace the existing download if Android would reject the upgrade.
-          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)"
-          test -n "$APKSIGNER"
-          "$APKSIGNER" verify --print-certs codex.apk > /tmp/new-cert.txt
+          if ! new_cert=$(python3 scripts/apk_certificate.py codex.apk); then
+            echo "::warning::Could not inspect APK signing. Leaving existing release untouched."
+            exit 0
+          fi
           if gh release view latest >/dev/null 2>&1; then
             mkdir -p /tmp/previous-apk
-            gh release download latest --pattern claude.apk --dir /tmp/previous-apk
-            "$APKSIGNER" verify --print-certs /tmp/previous-apk/claude.apk > /tmp/old-cert.txt
-            old_cert=$(grep 'Signer #1 certificate SHA-256 digest:' /tmp/old-cert.txt)
-            new_cert=$(grep 'Signer #1 certificate SHA-256 digest:' /tmp/new-cert.txt)
+            if ! gh release download latest --pattern claude.apk --dir /tmp/previous-apk ||
+               ! old_cert=$(python3 scripts/apk_certificate.py /tmp/previous-apk/claude.apk); then
+              echo "::warning::Could not establish previous release signing identity. Leaving it untouched."
+              exit 0
+            fi
             if [ "$old_cert" != "$new_cert" ] || [ -z "$old_cert" ]; then
               echo "::warning::Signing key does not match the current release. Keeping the previous APK and retaining this build as a workflow artifact."
               exit 0
