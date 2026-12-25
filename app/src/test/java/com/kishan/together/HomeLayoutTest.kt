@@ -48,6 +48,6 @@ class HomeLayoutTest {
         assertTrue(MAX_AVATAR_SIZE > 180f)
         assertTrue(ProfileShape.LANDSCAPE.widthScale > ProfileShape.LANDSCAPE.heightScale)
         assertTrue(ProfileShape.PORTRAIT.heightScale > ProfileShape.PORTRAIT.widthScale)
-        assertEquals(1f, ProfileShape.CIRCLE.widthScale)
+        assertEquals(1f, ProfileShape.CIRCLE.widthScale, 0f)
     }
 }

@@ -1019,7 +1019,7 @@ private fun MessageRow(
     val trigger = with(density) { 48.dp.toPx() }
     var swipe by remember(m.id) { mutableFloatStateOf(0f) }
     var swiping by remember(m.id) { mutableStateOf(false) }
-    val slide by animateFloatAsState(swipe, animationSpec = if (swiping) snap() else spring(stiffness = Spring.StiffnessMediumHigh),
+    val slide by animateFloatAsState(swipe, animationSpec = if (swiping) snap() else spring(stiffness = Spring.StiffnessMedium),
         label = "reply slide")
     val latestReply by rememberUpdatedState(onReply)
     val canSwipe = replyEnabled && !selecting && m.kind != "deleted"
