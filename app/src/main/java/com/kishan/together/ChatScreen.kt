@@ -1131,7 +1131,7 @@ private fun TextBody(
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current
     val widthPx = textMeasurer.measure(stamp, style = TextStyle(fontSize = 11.sp)).size.width
-    val widthSp = with(density) { widthPx.toDp().toSp() } + if (mine && m.kind != "deleted") 26.sp else 8.sp
+    val widthSp = (widthPx / (density.density * density.fontScale)).sp + if (mine && m.kind != "deleted") 26.sp else 8.sp
     val label = remember(text, stamp) { buildAnnotatedString {
         append(text)
         appendInlineContent("metadata", " ")

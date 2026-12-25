@@ -247,7 +247,7 @@ fun Home() {
         Toast.makeText(ctx, "Sent! " + Repo.display(cur, partner) + " will get a notification", Toast.LENGTH_SHORT).show()
     }
     val actions = buildList {
-        add(HomeAction("profile", "Profile", "👤") { profileFor = me })
+        add(HomeAction("profile", "Profile", "👤", pfps[me.uid]) { profileFor = me })
         add(HomeAction("active", if (hidden) "Status off" else "Active", if (hidden) "⚫" else "🟢") { activeStatus() })
         add(HomeAction("status", "My status", "✎") { showSheet = true })
         add(HomeAction("setup", "Setup", "⚙") { showChecklist = true })
@@ -263,7 +263,7 @@ fun Home() {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Codex", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                Text("Your connection", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(Repo.display(cur, me).ifBlank { Repo.name }, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
             }
             TextButton(onClick = { editingLayout = !editingLayout }) { Text(if (editingLayout) "Done" else "Edit layout") }
         }
@@ -371,7 +371,10 @@ fun Home() {
 /** Profile photo with a coloured status ring, or a plain coloured dot when there is no photo. */
 @Composable
 fun Avatar(photo: String?, ring: Color, size: Dp, onClick: () -> Unit) {
-    val img = remember(photo) { photo?.takeIf { it.isNotBlank() }?.let { decodePhoto(it) } }
+    val loaded by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, photo) {
+        value = withContext(Dispatchers.IO) { photo?.takeIf { it.isNotBlank() }?.let { decodePhoto(it) } }
+    }
+    val img = loaded
     if (img == null) {
         Box(Modifier.size(size).clip(CircleShape).background(ring).clickable(onClick = onClick))
         return

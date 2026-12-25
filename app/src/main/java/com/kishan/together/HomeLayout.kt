@@ -1,6 +1,7 @@
 package com.kishan.together
 
 import android.content.SharedPreferences
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -8,6 +9,7 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -16,6 +18,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -117,7 +123,7 @@ fun LayoutControls(layout: HomeLayout) {
     }
 }
 
-data class HomeAction(val id: String, val label: String, val symbol: String, val click: () -> Unit)
+data class HomeAction(val id: String, val label: String, val symbol: String, val photo: String? = null, val click: () -> Unit)
 
 @Composable
 fun ShortcutGrid(actions: List<HomeAction>, layout: HomeLayout, editing: Boolean) {
@@ -163,7 +169,12 @@ fun ShortcutGrid(actions: List<HomeAction>, layout: HomeLayout, editing: Boolean
                     ) {
                         Column(Modifier.fillMaxSize().padding(5.dp), horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center) {
-                            Text(action.symbol, fontSize = 23.sp, color = MaterialTheme.colorScheme.primary)
+                            val decoded by produceState<ImageBitmap?>(null, action.photo) {
+                                value = withContext(Dispatchers.IO) { action.photo?.takeIf { it.isNotBlank() }?.let { decodePhoto(it) } }
+                            }
+                            val avatar = decoded
+                            if (avatar != null) Image(avatar, "Your profile photo", modifier = Modifier.size(30.dp).clip(CircleShape), contentScale = ContentScale.Crop)
+                            else Text(action.symbol, fontSize = 23.sp, color = MaterialTheme.colorScheme.primary)
                             Text(action.label, fontSize = 12.sp, textAlign = TextAlign.Center, maxLines = 2, fontWeight = FontWeight.Medium)
                             if (editing) Row {
                                 IconButton(enabled = i > 0, onClick = { layout.moveShortcut(action.id, sorted[i-1].id) }, modifier = Modifier.size(36.dp)) { Icon(Ic.left, "Move earlier") }
