@@ -89,7 +89,14 @@ data class Room(
     val nicks: Map<String, String> = emptyMap(),
     val pfps: Map<String, String> = emptyMap(),
     val cats: List<Cat> = emptyList(),
+    val departures: Map<String, Long> = emptyMap(),
+    val partnerRemoved: Boolean = false,
 )
+
+/** An offline member still exists. Only a removed member or departure marker counts as left. */
+internal fun Room.partnerLeft(myUid: String): Boolean =
+    users.values.none { it.uid != myUid } &&
+        (partnerRemoved || departures.any { it.key != myUid && it.value > 0L })
 
 private val DEFAULT_NAMES = mapOf("tag" to "Doing", "mood" to "Mood", "body" to "Cycle")
 
@@ -171,6 +178,7 @@ object Repo {
     fun display(room: String, p: Person) = data.value[room]?.nicks?.get(p.uid)?.takeIf { it.isNotBlank() } ?: p.name
 
     fun partner(room: String) = data.value[room]?.users?.values?.firstOrNull { it.uid != uid }
+    fun partnerLeft(room: Room): Boolean = room.partnerLeft(uid)
 
     private fun person() = db.getReference("people/$uid")
     private fun me(room: String) = db.getReference("rooms/$room/users/$uid")
@@ -266,6 +274,14 @@ object Repo {
         val root = db.getReference("rooms/$room")
         fun edit(f: (Room) -> Room) = data.update { it + (room to f(it[room] ?: Room())) }
 
+        watch(root.child("departures"), ls) { s ->
+            val departed = s.children.mapNotNull { c ->
+                val id = c.key ?: return@mapNotNull null
+                val time = c.getValue(Long::class.java) ?: return@mapNotNull null
+                id to time
+            }.toMap()
+            edit { r -> r.copy(departures = departed) }
+        }
         watch(root.child("nicks"), ls) { s ->
             val m = s.children.associate { it.key!! to (it.getValue(String::class.java) ?: "") }
             edit { r -> r.copy(nicks = m) }
@@ -297,9 +313,13 @@ object Repo {
         watch(root.child("users"), ls) { s ->
             // A user with no name is a leftover from a device that already left; skip it.
             val map = s.children.filter { it.hasChild("name") }.associate { it.key!! to parse(it) }
-            edit { r -> r.copy(users = map) }
-            map[uid]?.let { syncSet("hist", room, it.hist) }
             val p = map.values.firstOrNull { it.uid != uid }
+            // Older clients delete their membership without writing a departure marker.
+            // Offline devices stay in the users collection; only a removed member signals departure.
+            val wasPartner = prefs.getBoolean("had_partner_$room", false) || prevPartner[room] != null
+            if (p != null) prefs.edit().putBoolean("had_partner_$room", true).apply()
+            edit { r -> r.copy(users = map, partnerRemoved = p == null && map.containsKey(uid) && wasPartner && connected.value) }
+            map[uid]?.let { syncSet("hist", room, it.hist) }
             if (room in loaded && p != null) prevPartner[room]?.let { old -> notifyChanges(room, old, p) }
             // Tell the partner their displayed message reached this phone.
             if (p != null && p.msg.isNotBlank() && p.msgAt > 0 && p.msgDel < p.msgAt) {
@@ -484,6 +504,7 @@ object Repo {
         val on = localOnline
         // Clear the old single-device fields (presence lives under dev/). There's no Hidden any more, so always visible.
         me(room).updateChildren(mapOf("name" to name, "visible" to true, "online" to null, "since" to null, "lastSeen" to null))
+        db.getReference("rooms/$room/departures/$uid").removeValue()
         val d = mutableMapOf<String, Any>("on" to on)
         if (on) d["beat"] = ServerValue.TIMESTAMP
         if (on && pushed.add(room)) d["since"] = ServerValue.TIMESTAMP
@@ -585,14 +606,19 @@ object Repo {
         select(room)
     }
 
-    /** Removes this person (all their devices) from a connection. Deletes the code entirely if nobody else is in it. */
+    /** Removes this person from the connection, with a timestamp for the remaining partner. */
     fun leave(room: String) {
         dev(room).onDisconnect().cancel()
-        val others = data.value[room]?.users?.keys.orEmpty() - uid
-        val ref = db.getReference("rooms/$room")
-        if (others.isEmpty()) ref.removeValue()
-        else ref.updateChildren(mapOf("users/$uid" to null, "nicks/$uid" to null, "pfp/$uid" to null, "history/$uid" to null, "nickBy/$uid" to null, "pfpBy/$uid" to null))
-        person().child("rooms/$room").removeValue()
+        val path = "rooms/$room"
+        // Atomic update: the departing user's record disappears with a departure marker.
+        // Do not delete the whole room based on potentially stale/offline membership data.
+        db.reference.updateChildren(mapOf(
+            "$path/users/$uid" to null, "$path/nicks/$uid" to null, "$path/pfp/$uid" to null,
+            "$path/history/$uid" to null, "$path/nickBy/$uid" to null, "$path/pfpBy/$uid" to null,
+            "$path/departures/$uid" to ServerValue.TIMESTAMP,
+            "people/$uid/rooms/$room" to null
+        ))
+        prefs.edit().remove("had_partner_$room").apply()
         setRooms(rooms.value - room)
     }
 

@@ -284,9 +284,12 @@ fun Home() {
         ElevatedCard(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
             Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 if (partner == null) {
-                    Text("Waiting for your partner", fontSize = 21.sp, fontWeight = FontWeight.SemiBold)
+                    val left = Repo.partnerLeft(room)
+                    Text(if (left) "Partner left the connection" else if (!connected) "Waiting for connection…" else "Waiting for your partner",
+                        fontSize = 21.sp, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(8.dp))
-                    Text("Code: $cur", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(if (left) "They are no longer connected to this room." else "Code: $cur",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else {
                     PartnerStatus(partner, nicks, pfps[partner.uid], room.cats, now, placement = layout,
                         editing = editingLayout) { profileFor = partner }
@@ -562,14 +565,14 @@ fun MySheet(
     if (leaving) {
         AlertDialog(
             onDismissRequest = { leaving = false },
-            title = { Text("So you hate me?") },
+            title = { Text("Leave this connection?") },
             text = { Text("Leaving stops sharing and removes your status, photo, nickname and message from this connection on all your devices.") },
             confirmButton = {
                 TextButton(onClick = { leaving = false; onLeft(); Repo.leave(cur) }) {
-                    Text("Yes, I don't love you anymore", color = MaterialTheme.colorScheme.error)
+                    Text("Leave", color = MaterialTheme.colorScheme.error)
                 }
             },
-            dismissButton = { TextButton(onClick = { leaving = false }) { Text("No, I still love you") } },
+            dismissButton = { TextButton(onClick = { leaving = false }) { Text("Cancel") } },
         )
     }
     if (showLink) {

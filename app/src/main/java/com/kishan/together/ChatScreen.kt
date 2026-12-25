@@ -222,7 +222,8 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
     val byId = remember(list) { list.associateBy { it.id } }
     val r = data[room] ?: Room()
     val partner = r.users.values.firstOrNull { it.uid != Repo.uid }
-    val partnerName = partner?.let { Repo.display(room, it) } ?: "Waiting…"
+    val ended = Repo.partnerLeft(r)
+    val partnerName = partner?.let { Repo.display(room, it) } ?: if (ended) "Connection ended" else "Waiting…"
     var calendarNow by remember { mutableLongStateOf(Repo.now()) }
     LaunchedEffect(Unit) { while (true) { calendarNow = Repo.now(); delay(60_000) } }
 
@@ -562,7 +563,9 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
             }
 
             // ---- input bar
-            Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
+            if (ended) Surface(color = c.input, modifier = Modifier.fillMaxWidth().navigationBarsPadding()) {
+                Text("Partner left the connection", modifier = Modifier.padding(16.dp), color = c.meta, fontSize = 14.sp)
+            } else Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
                 if (loadingPhoto) LinearProgressIndicator(Modifier.fillMaxWidth(), color = c.green)
                 Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 6.dp), verticalAlignment = Alignment.Bottom) {
                     Surface(color = c.input, shape = RoundedCornerShape(26.dp), modifier = Modifier.weight(1f), shadowElevation = 0.5.dp) {
