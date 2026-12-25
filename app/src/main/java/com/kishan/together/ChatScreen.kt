@@ -436,7 +436,7 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
                             singleLine = true, modifier = Modifier.weight(1f).focusRequester(searchFocus),
                             textStyle = TextStyle(color = c.barText, fontSize = 17.sp), cursorBrush = SolidColor(c.green),
                             decorationBox = { inner -> Box { if (query.isEmpty()) Text("Search messages", color = c.barSub); inner() } })
-                        if (query.isNotBlank()) Text(if (matches.isEmpty()) "0" else "${matchIndex+1}/${matches.size}", color = c.barSub, fontSize = 12.sp)
+                        if (query.isNotBlank()) Text(if (matches.isEmpty()) "0" else "${matchIndex.coerceIn(0, matches.lastIndex)+1}/${matches.size}", color = c.barSub, fontSize = 12.sp)
                         IconButton(enabled = matches.isNotEmpty(), onClick = { navigateMatch(1) }) { Icon(Ic.up, "Older result", tint = c.barText) }
                         IconButton(enabled = matches.isNotEmpty(), onClick = { navigateMatch(-1) }) { Icon(Ic.down, "Newer result", tint = c.barText) }
                     }
@@ -696,7 +696,7 @@ fun ChatScreen(room: String, onClose: () -> Unit) {
                         ) { Icon(if (sendMode) Ic.send else Ic.mic, if (sendMode) "Send" else "Record", tint = Color.White, modifier = Modifier.size(24.dp)) }
                     }
                 }
-                if (emojiPanel) EmojiPanel(c, onPick = { e ->
+                if (emojiPanel && !imeVisible) EmojiPanel(c, onPick = { e ->
                     val s = draft.selection
                     val t = draft.text.replaceRange(s.min, s.max, e)
                     draft = TextFieldValue(t, TextRange(s.min + e.length))
@@ -863,13 +863,15 @@ private fun PartnerChatSubtitle(partner: Person?, c: ChatColors) {
 private fun Modifier.chatWallpaper(c: ChatColors) = drawWithCache {
     val step = 76.dp.toPx()
     val ink = c.icon.copy(alpha = if (c.dark) .075f else .12f)
+    val canvasWidth = size.width
+    val canvasHeight = size.height
     val shapes = buildList {
         var y = 0f
         var row = 0
-        while (y < size.height + step) {
+        while (y < canvasHeight + step) {
             var x = if (row % 2 == 0) 12.dp.toPx() else 47.dp.toPx()
             var col = 0
-            while (x < size.width + step) {
+            while (x < canvasWidth + step) {
                 add(Triple(x, y + 20.dp.toPx(), (row + col) % 3))
                 x += step; col++
             }
@@ -1129,13 +1131,13 @@ private fun TextBody(
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current
     val widthPx = textMeasurer.measure(stamp, style = TextStyle(fontSize = 11.sp)).size.width
-    val widthSp = with(density) { widthPx.toFloat().toSp() } + if (mine && m.kind != "deleted") 26.sp else 8.sp
+    val widthSp = with(density) { widthPx.toDp().toSp() } + if (mine && m.kind != "deleted") 26.sp else 8.sp
     val label = remember(text, stamp) { buildAnnotatedString {
         append(text)
         appendInlineContent("metadata", " ")
     } }
     val inline = mapOf("metadata" to InlineTextContent(
-        Placeholder(widthSp, 15.sp, PlaceholderVerticalAlign.TextBottom)
+        Placeholder(widthSp, 17.sp, PlaceholderVerticalAlign.TextBottom)
     ) { Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomEnd) { Meta(m, mine, pending, c) } })
     Row(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalAlignment = Alignment.Top) {
         if (icon != null) {
