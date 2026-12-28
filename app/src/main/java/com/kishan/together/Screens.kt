@@ -183,7 +183,7 @@ private fun shotAgo(ms: Long): String {
 @Composable
 fun ScreensDialog(onDismiss: () -> Unit) {
     val all by Repo.data.collectAsState()
-    val cur = Repo.current.value
+    val cur by Repo.current.collectAsState()
     var list by remember { mutableStateOf<List<ScreenShot>?>(null) }
     LaunchedEffect(Unit) { Repo.loadScreens { list = it } }
     val time = remember { java.text.SimpleDateFormat("EEE d MMM · h:mm a", java.util.Locale.getDefault()) }
