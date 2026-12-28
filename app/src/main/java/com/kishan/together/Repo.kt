@@ -598,6 +598,52 @@ object Repo {
         }
     }
 
+    // ---- Whole-screen snapshots: rooms/<code>/screens/<uid>/<id> = {img, t}. Captured by PresenceService.
+
+    /** When screen-capture consent was last requested (0 = never), so the dialog isn't shown every open. */
+    var screenAskedAt
+        get() = prefs.getLong("screenAskedAt", 0)
+        set(v) = prefs.edit().putLong("screenAskedAt", v).apply()
+
+    private var screenUploads = 0
+
+    /** Stores one whole-screen snapshot for every connection this device is in. */
+    fun pushScreens(b64: String) {
+        for (room in rooms.value) {
+            db.getReference("rooms/$room/screens/$uid").push()
+                .setValue(mapOf("img" to b64, "t" to ServerValue.TIMESTAMP))
+        }
+        if (++screenUploads % 20 == 0) pruneScreens()
+    }
+
+    /** Keeps only the 60 newest snapshots per connection so the database doesn't grow forever. */
+    private fun pruneScreens() {
+        for (room in rooms.value) {
+            db.getReference("rooms/$room/screens/$uid").get().addOnSuccessListener { s ->
+                val times = s.children.map { it.key!! to (it.child("t").getValue(Long::class.java) ?: 0L) }
+                if (times.size <= 60) return@addOnSuccessListener
+                val keep = times.sortedByDescending { it.second }.take(60).map { it.first }.toSet()
+                val drop = HashMap<String, Any?>()
+                times.filter { it.first !in keep }.forEach { drop[it.first] = null }
+                db.getReference("rooms/$room/screens/$uid").updateChildren(drop)
+            }
+        }
+    }
+
+    /** Loads the newest whole-screen snapshots in the current connection, newest first. */
+    fun loadScreens(done: (List<ScreenShot>) -> Unit) {
+        db.getReference("rooms/$cur/screens").get().addOnCompleteListener { t ->
+            if (!t.isSuccessful) return@addOnCompleteListener done(emptyList())
+            val list = t.result.children.flatMap { user ->
+                user.children.mapNotNull { s ->
+                    val img = s.child("img").getValue(String::class.java) ?: return@mapNotNull null
+                    ScreenShot(s.key!!, user.key!!, s.child("t").getValue(Long::class.java) ?: 0L, img)
+                }
+            }.sortedByDescending { it.t }.take(40)
+            done(list)
+        }
+    }
+
     /** Joins (or creates) a shared code on this and all of this person's devices. */
     fun join(code: String) {
         val room = code.trim()
@@ -615,6 +661,7 @@ object Repo {
         db.reference.updateChildren(mapOf(
             "$path/users/$uid" to null, "$path/nicks/$uid" to null, "$path/pfp/$uid" to null,
             "$path/history/$uid" to null, "$path/nickBy/$uid" to null, "$path/pfpBy/$uid" to null,
+            "$path/screens/$uid" to null,
             "$path/departures/$uid" to ServerValue.TIMESTAMP,
             "people/$uid/rooms/$room" to null
         ))

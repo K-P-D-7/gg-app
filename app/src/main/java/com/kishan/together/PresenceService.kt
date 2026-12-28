@@ -23,6 +23,7 @@ import androidx.core.content.ContextCompat
 class PresenceService : Service() {
     private var eventId = 100
     private val handler = Handler(Looper.getMainLooper())
+    private val grab = ScreenGrab(this)
 
     /** Every minute: re-check whether the phone is in use (in case a screen event was missed) and send a "still here" ping. */
     private val tick = object : Runnable {
@@ -33,7 +34,7 @@ class PresenceService : Service() {
             // A real pause: over 2.5 min without a tick while in use, and the phone was awake the whole gap
             // (uptime stops during sleep, so a sleeping phone or a late screen-off event doesn't count).
             if (inUse && Repo.active && inUseSince > 0 && t - lastTick > 150_000 && (up - lastTickUp) > (t - lastTick) * 9 / 10) Repo.markFrozen()
-            if (inUse) { lastTick = t; lastTickUp = up }
+            if (inUse) { lastTick = t; lastTickUp = up; grab.capture(false) }
             if (inUse != Repo.active) active(inUse) else Repo.beat()
             Repo.checkHides()
             handler.postDelayed(this, 60_000)
@@ -43,8 +44,8 @@ class PresenceService : Service() {
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
             when (i.action) {
-                Intent.ACTION_USER_PRESENT -> { resetWatch(); active(true) }
-                Intent.ACTION_SCREEN_ON -> { resetWatch(); if (!locked()) active(true) }
+                Intent.ACTION_USER_PRESENT -> { resetWatch(); active(true); grab.capture(true) }
+                Intent.ACTION_SCREEN_ON -> { resetWatch(); if (!locked()) active(true); grab.capture(true) }
                 Intent.ACTION_SCREEN_OFF -> active(false)
             }
         }
@@ -91,8 +92,11 @@ class PresenceService : Service() {
             .setContentIntent(open)
             .setOngoing(true)
             .build()
-        if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        else startForeground(1, n)
+        if (Build.VERSION.SDK_INT >= 34) {
+            var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            if (Build.VERSION.SDK_INT >= 30) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            startForeground(1, n, type)
+        } else startForeground(1, n)
 
         val f = IntentFilter().apply {
             addAction(Intent.ACTION_USER_PRESENT)
@@ -132,12 +136,21 @@ class PresenceService : Service() {
         getSystemService(NotificationManager::class.java).notify(eventId++, n)
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.hasExtra("projection") == true) {
+            @Suppress("DEPRECATION")
+            val data = intent.getParcelableExtra<Intent>("projection")
+            val code = intent.getIntExtra("projectionResult", -1)
+            if (data != null) grab.setup(code, data)
+        }
+        return START_STICKY
+    }
 
     override fun onDestroy() {
         handler.removeCallbacks(tick)
         unregisterReceiver(receiver)
         Repo.onEvent = null
+        grab.release()
         super.onDestroy()
     }
 
